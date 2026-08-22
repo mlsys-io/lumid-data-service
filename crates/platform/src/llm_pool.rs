@@ -29,15 +29,20 @@ pub struct BackendHandle {
     inflight: AtomicI32,
     healthy: AtomicBool,
     failures: AtomicU32,
+    /// Concurrency roof: when in-flight reaches this, the backend is "full" and
+    /// is treated as unavailable by the resolver (overflow to OpenRouter when
+    /// every local backend is full). 0 disables the roof.
+    max_concurrency: u32,
 }
 
 impl BackendHandle {
-    fn new(url: String) -> Self {
+    fn new(url: String, max_concurrency: u32) -> Self {
         Self {
             url,
             inflight: AtomicI32::new(0),
             healthy: AtomicBool::new(true),
             failures: AtomicU32::new(0),
+            max_concurrency,
         }
     }
 
@@ -47,6 +52,16 @@ impl BackendHandle {
 
     pub fn inflight(&self) -> i32 {
         self.inflight.load(Relaxed)
+    }
+
+    /// Whether this backend is at its concurrency roof. A roof of 0 never saturates.
+    /// A roof must not also trip on the circuit being open — it is a load gate,
+    /// orthogonal to health. Only the load signal matters here.
+    pub fn at_roof(&self) -> bool {
+        if self.max_concurrency == 0 {
+            return false;
+        }
+        self.inflight() >= self.max_concurrency as i32
     }
 
     /// Acquire an in-flight slot. The returned guard decrements on drop.
@@ -106,11 +121,12 @@ impl BackendPool {
         let mut all: Vec<Arc<BackendHandle>> = Vec::new();
         let mut seen: HashMap<String, Arc<BackendHandle>> = HashMap::new();
 
+        let max_concurrency = s.llm_backend_max_concurrency;
         let mut intern = |url: &str| -> Arc<BackendHandle> {
             let key = url.trim_end_matches('/').to_string();
             seen.entry(key.clone())
                 .or_insert_with(|| {
-                    let h = Arc::new(BackendHandle::new(key));
+                    let h = Arc::new(BackendHandle::new(key, max_concurrency));
                     all.push(h.clone());
                     h
                 })
@@ -153,9 +169,12 @@ impl BackendPool {
 
         let mut sorted: Vec<Arc<BackendHandle>> = handles.iter().cloned().collect();
         sorted.sort_by_key(|h| {
-            // Unhealthy backends sort far last; within healthy, prefer fewer inflight.
-            let tier = if h.is_healthy() { 0i32 } else { 1_000_000 };
-            tier + h.inflight()
+            // Sort order: healthy < unhealthy; within each, not-at-roof < at-roof;
+            // within each tier, fewer in-flight first. A saturated backend is tried
+            // last (still a retry candidate), never silently dropped.
+            let health = if h.is_healthy() { 0i32 } else { 1_000_000 };
+            let roof = if h.at_roof() { 100_000 } else { 0 };
+            health + roof + h.inflight()
         });
         sorted
     }

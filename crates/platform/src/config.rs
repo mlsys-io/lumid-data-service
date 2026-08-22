@@ -162,11 +162,22 @@ pub struct Settings {
     /// round-robin across the URL list; everything else goes to the primary.
     /// `/v1/models` aggregates all backends.
     pub llm_backends: Vec<(String, Vec<String>)>,
+    /// Per-backend concurrency roof for the local LLM pool (`LUMID_LLM_BACKEND_MAX_CONCURRENCY`).
+    /// When EVERY resolved local backend for a model is at this in-flight roof (healthy
+    /// but saturated), the request overflows to the OpenRouter catch-all instead of
+    /// piling onto the saturated backend. Protects the on-prem GB10 deepseek from the
+    /// saturation-tipping-into-prefill-stall regime. 0 disables the roof (never overflow).
+    pub llm_backend_max_concurrency: u32,
     /// Catch-all backend URL for any explicitly-specified model that isn't the
     /// primary and isn't in `llm_backends`. When set (e.g. `https://openrouter.ai/api`),
     /// unknown model IDs are forwarded there rather than rejected or sent to local.
     /// Empty (default) = fall through to primary.
     pub llm_openrouter_url: String,
+    /// Optional bearer for the OpenRouter catch-all path (`LLM_OPENROUTER_KEY`).
+    /// When set, injected instead of `llm_api_key` on calls to `llm_openrouter_url`.
+    /// Lets kimi-k3 (direct Moonshot, `llm_api_key`) and GLM-5.2 (OpenRouter,
+    /// `llm_openrouter_key`) share the same lumid-llm instance without a key conflict.
+    pub llm_openrouter_key: String,
     /// Optional bearer for upstream LLM calls made by the agent loop. When
     /// non-empty, the platform injects `Authorization: Bearer <key>` on the
     /// requests it originates from the agent loop. The `/v1/*` proxy does NOT
@@ -336,9 +347,11 @@ impl Settings {
                 })
                 .filter(|(m, urls)| !m.is_empty() && !urls.is_empty())
                 .collect(),
+            llm_backend_max_concurrency: env_u32("LLM_BACKEND_MAX_CONCURRENCY", 16),
             llm_openrouter_url: env_str("LLM_OPENROUTER_URL", "")
                 .trim_end_matches('/')
                 .to_string(),
+            llm_openrouter_key: env_str("LLM_OPENROUTER_KEY", ""),
             llm_api_key: env_str("LLM_API_KEY", ""),
             user_schemas: env_str("USER_SCHEMAS", "")
                 .split(',')
