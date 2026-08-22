@@ -53,6 +53,49 @@ use crate::state::AppState;
 const KEEPALIVE_FRAME: &[u8] = b": keep-alive\n\n";
 const KEEPALIVE_INTERVAL_S: u64 = 15;
 
+/// Tracks whether the bytes forwarded so far end on an SSE frame boundary.
+///
+/// WHY THIS EXISTS. Upstream chunks are relayed verbatim — `bytes_stream()`
+/// yields whatever the transport produced (HTTP/2 DATA frames, chunked-encoding
+/// chunks, TCP segments), which routinely cuts a single ~300-byte `data:` line
+/// in half. The keep-alive timer is periodic wall-clock, not idle-based, and the
+/// `select!` is biased, so on any stream longer than 15 s it fires in the next
+/// inter-chunk gap — which may land mid-line. Splicing `: keep-alive\n\n` there
+/// puts a blank line INSIDE a `data:` payload, and a blank line terminates the
+/// SSE frame: the client dispatches the half it has to JSON.parse and gets
+/// "Unexpected EOF", then misframes the orphaned tail as well.
+///
+/// A keep-alive is only ever needed when the upstream is SILENT, and silence by
+/// definition follows a completed frame — so refusing to emit one mid-frame
+/// costs nothing and removes the corruption entirely.
+#[derive(Default)]
+struct FrameBoundary {
+    /// Last two bytes forwarded, oldest first. A boundary is "\n\n".
+    tail: [u8; 2],
+    started: bool,
+}
+
+impl FrameBoundary {
+    /// Record bytes that were just forwarded to the client.
+    fn observe(&mut self, b: &[u8]) {
+        if b.is_empty() {
+            return;
+        }
+        self.started = true;
+        if b.len() >= 2 {
+            self.tail = [b[b.len() - 2], b[b.len() - 1]];
+        } else {
+            self.tail = [self.tail[1], b[0]];
+        }
+    }
+
+    /// True when it is safe to inject a standalone SSE frame. Nothing sent yet
+    /// also counts — the stream is at a boundary by definition.
+    fn at_boundary(&self) -> bool {
+        !self.started || self.tail == [b'\n', b'\n']
+    }
+}
+
 // ─────────────────────────────────────────── helpers
 
 /// The model named in a (post-default) request body, if non-empty.
@@ -281,17 +324,22 @@ async fn proxy_stream_peer(
         ka.set_missed_tick_behavior(MissedTickBehavior::Delay);
         ka.tick().await;
         let mut upstream = Box::pin(resp.bytes_stream());
+        let mut fb = FrameBoundary::default();
         loop {
             tokio::select! {
                 biased;
                 chunk = upstream.next() => {
                     match chunk {
-                        Some(Ok(b)) => { if tx.send(b).is_err() { break; } }
+                        Some(Ok(b)) => {
+                            fb.observe(&b);
+                            if tx.send(b).is_err() { break; }
+                        }
                         _ => break,
                     }
                 }
                 _ = ka.tick() => {
-                    if tx.send(Bytes::from_static(KEEPALIVE_FRAME)).is_err() { break; }
+                    // Never mid-frame — see FrameBoundary.
+                    if fb.at_boundary() && tx.send(Bytes::from_static(KEEPALIVE_FRAME)).is_err() { break; }
                 }
             }
         }
@@ -522,17 +570,22 @@ async fn proxy_stream(
             ka.set_missed_tick_behavior(MissedTickBehavior::Delay);
             ka.tick().await;
             let mut upstream = Box::pin(upstream.bytes_stream());
+            let mut fb = FrameBoundary::default();
             loop {
                 tokio::select! {
                     biased;
                     chunk = upstream.next() => {
                         match chunk {
-                            Some(Ok(b)) => { if tx.send(b).is_err() { break; } }
+                            Some(Ok(b)) => {
+                                fb.observe(&b);
+                                if tx.send(b).is_err() { break; }
+                            }
                             _ => break,
                         }
                     }
                     _ = ka.tick() => {
-                        if tx.send(Bytes::from_static(KEEPALIVE_FRAME)).is_err() { break; }
+                        // Never mid-frame — see FrameBoundary.
+                        if fb.at_boundary() && tx.send(Bytes::from_static(KEEPALIVE_FRAME)).is_err() { break; }
                     }
                 }
             }
@@ -561,15 +614,20 @@ async fn proxy_stream_openrouter(st: &AppState, path: &str, body: &Value) -> Res
                 ka.set_missed_tick_behavior(MissedTickBehavior::Delay);
                 ka.tick().await;
                 let mut stream = Box::pin(upstream.bytes_stream());
+                let mut fb = FrameBoundary::default();
                 loop {
                     tokio::select! {
                         biased;
                         chunk = stream.next() => match chunk {
-                            Some(Ok(b)) => { if tx.send(b).is_err() { break; } }
+                            Some(Ok(b)) => {
+                                fb.observe(&b);
+                                if tx.send(b).is_err() { break; }
+                            }
                             _ => break,
                         },
                         _ = ka.tick() => {
-                            if tx.send(Bytes::from_static(KEEPALIVE_FRAME)).is_err() { break; }
+                            // Never mid-frame — see FrameBoundary.
+                            if fb.at_boundary() && tx.send(Bytes::from_static(KEEPALIVE_FRAME)).is_err() { break; }
                         }
                     }
                 }
@@ -828,4 +886,64 @@ pub async fn count_tokens(
         Err(e) => return e.into_response(),
     };
     dispatch_json(&st, ident, reqwest::Method::POST, "/v1/messages/count_tokens", &body).await
+}
+
+#[cfg(test)]
+mod frame_boundary_tests {
+    use super::FrameBoundary;
+
+    /// A keep-alive may be injected before anything has been sent.
+    #[test]
+    fn empty_stream_is_at_boundary() {
+        assert!(FrameBoundary::default().at_boundary());
+    }
+
+    /// After a COMPLETE SSE frame the stream is at a boundary.
+    #[test]
+    fn complete_frame_is_at_boundary() {
+        let mut fb = FrameBoundary::default();
+        fb.observe(b"data: {\"a\":1}\n\n");
+        assert!(fb.at_boundary());
+    }
+
+    /// Mid-line — the case that used to splice ": keep-alive\n\n" into a JSON
+    /// payload and make the client throw "Unexpected EOF".
+    #[test]
+    fn mid_line_is_not_at_boundary() {
+        let mut fb = FrameBoundary::default();
+        fb.observe(b"data: {\"id\":\"chatcmpl-x\",\"cho");
+        assert!(!fb.at_boundary(), "must refuse to inject a keep-alive mid-frame");
+    }
+
+    /// A frame whose terminating blank line is split across two chunks must
+    /// still be recognised as a boundary once both halves are forwarded.
+    #[test]
+    fn boundary_split_across_chunks() {
+        let mut fb = FrameBoundary::default();
+        fb.observe(b"data: {\"a\":1}\n");
+        assert!(!fb.at_boundary(), "one newline is end-of-line, not end-of-frame");
+        fb.observe(b"\n");
+        assert!(fb.at_boundary(), "the second newline completes the frame");
+    }
+
+    /// Single-byte chunks must not corrupt the two-byte tail tracking.
+    #[test]
+    fn single_byte_chunks_track_correctly() {
+        let mut fb = FrameBoundary::default();
+        for b in b"data: x\n\n" {
+            fb.observe(&[*b]);
+        }
+        assert!(fb.at_boundary());
+        fb.observe(b"d");
+        assert!(!fb.at_boundary());
+    }
+
+    /// An empty chunk must not be mistaken for progress.
+    #[test]
+    fn empty_chunk_is_ignored() {
+        let mut fb = FrameBoundary::default();
+        fb.observe(b"data: partial");
+        fb.observe(b"");
+        assert!(!fb.at_boundary());
+    }
 }
