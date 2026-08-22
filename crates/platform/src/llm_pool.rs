@@ -157,11 +157,18 @@ impl BackendPool {
 
     /// Backends to try for `model`, sorted: healthy-least-loaded first, then
     /// unhealthy (fallback of last resort). Returns empty when nothing is configured.
+    ///
+    /// The primary fallback applies ONLY when the caller did not name a model
+    /// (`None`). An explicitly-named-but-unknown model must return EMPTY so the
+    /// caller's OpenRouter catch-all fires — routing it to the primary (the GB10)
+    /// makes the backend reject the unknown id and the OpenRouter offload never
+    /// happens. This is what silently broke `deepseek/deepseek-v4-flash-0731`:
+    /// it fell through to the primary GB10, which returned "model does not exist".
     pub fn backends_for(&self, model: Option<&str>) -> Vec<Arc<BackendHandle>> {
-        let handles = model
-            .and_then(|m| self.by_model.get(m))
-            .map(|v| v.as_slice())
-            .or_else(|| self.primary.as_ref().map(std::slice::from_ref));
+        let handles = match model {
+            Some(m) => self.by_model.get(m).map(|v| v.as_slice()),
+            None => self.primary.as_ref().map(std::slice::from_ref),
+        };
 
         let Some(handles) = handles else {
             return vec![];
