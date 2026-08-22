@@ -168,6 +168,23 @@ pub struct Settings {
     /// piling onto the saturated backend. Protects the on-prem GB10 deepseek from the
     /// saturation-tipping-into-prefill-stall regime. 0 disables the roof (never overflow).
     pub llm_backend_max_concurrency: u32,
+    /// Seconds to wait for a LOCAL backend's response headers before abandoning it
+    /// and overflowing to OpenRouter (`LUMID_LLM_LOCAL_TTFB_TIMEOUT_S`). 0 = disabled.
+    ///
+    /// This is the STALL guard, and it is a different failure than the concurrency
+    /// roof. vLLM does not emit response headers until it has finished prefill, so
+    /// the wait for headers IS the time-to-first-token. A single user with a large
+    /// transcript never trips the roof (in-flight count is 1) and never trips the
+    /// health check (the backend is fine, just slow) — it simply takes longer than
+    /// the client is willing to wait, and the turn dies with nothing to show. That
+    /// is the "stall after an agent or a shell command" case: the turn carrying a
+    /// big tool result pays a cold prefill at ~1.2k tok/s.
+    ///
+    /// Because no byte has been written to the client yet when this fires, the
+    /// request can still be re-sent to OpenRouter transparently. Set it BELOW the
+    /// client's own timeout (Claude Code sends x-stainless-timeout=60) so the
+    /// fallback has time to answer.
+    pub llm_local_ttfb_timeout_s: u64,
     /// Catch-all backend URL for any explicitly-specified model that isn't the
     /// primary and isn't in `llm_backends`. When set (e.g. `https://openrouter.ai/api`),
     /// unknown model IDs are forwarded there rather than rejected or sent to local.
@@ -355,6 +372,7 @@ impl Settings {
                 .filter(|(m, urls)| !m.is_empty() && !urls.is_empty())
                 .collect(),
             llm_backend_max_concurrency: env_u32("LLM_BACKEND_MAX_CONCURRENCY", 16),
+            llm_local_ttfb_timeout_s: env_u32("LLM_LOCAL_TTFB_TIMEOUT_S", 0) as u64,
             llm_openrouter_url: env_str("LLM_OPENROUTER_URL", "")
                 .trim_end_matches('/')
                 .to_string(),

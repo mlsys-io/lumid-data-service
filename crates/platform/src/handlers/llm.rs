@@ -151,6 +151,29 @@ fn rewrite_model_for_openrouter(st: &AppState, body: &Value) -> Value {
     b
 }
 
+/// Whether a request may be sent to OpenRouter as a FALLBACK (local pool
+/// unreachable or stalled), as opposed to the bounded roof-overflow.
+///
+/// Both conditions are required:
+///   * an OpenRouter base URL is configured, and
+///   * the model appears in `llm_openrouter_model_map`.
+///
+/// The map is the operator's explicit "this local model has this OpenRouter
+/// equivalent" statement, so gating on it keeps the deliberately-removed
+/// unknown-model catch-all from creeping back in through the fallback door: a
+/// typo'd or unlisted id gets an honest error, never an external bill. It is
+/// also required for correctness — our short ids (`deepseek-v4-flash`) are not
+/// valid OpenRouter ids and 400 there without the rewrite.
+///
+/// Pure and separated from AppState so the policy is unit-testable.
+fn offload_allowed(
+    openrouter_url: &str,
+    map: &std::collections::HashMap<String, String>,
+    model: Option<&str>,
+) -> bool {
+    !openrouter_url.is_empty() && model.map(|m| map.contains_key(m)).unwrap_or(false)
+}
+
 fn require_object(body: Value) -> Result<Value, ApiError> {
     if body.is_object() {
         Ok(body)
@@ -307,7 +330,7 @@ async fn proxy_stream_peer(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("peer POST {path} → {} stream failed: {e}", peer.id);
-            let frame = format!("data: {}\n\n", json!({ "error": "upstream unreachable" }));
+            let frame = format!("data: {}\n\ndata: [DONE]\n\n", json!({ "error": "upstream unreachable" }));
             return sse_response(Body::from(frame));
         }
     };
@@ -315,7 +338,7 @@ async fn proxy_stream_peer(
         let code = resp.status().as_u16();
         let err_text = resp.text().await.unwrap_or_default();
         let err_text: String = err_text.chars().take(1024).collect();
-        let frame = format!("data: {}\n\n", json!({ "error": err_text, "status": code }));
+        let frame = format!("data: {}\n\ndata: [DONE]\n\n", json!({ "error": err_text, "status": code }));
         return sse_response(Body::from(frame));
     }
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
@@ -386,12 +409,31 @@ fn resolve(
         // trade: the on-prem roof is the guardrail, OpenRouter absorbs the peak.
         let all_at_roof = st.settings.llm_backend_max_concurrency > 0
             && backends.iter().all(|h| h.at_roof());
-        if all_at_roof && !st.llm_pool.openrouter_url.is_empty() {
+        // ALSO overflow when every local backend for this model is UNHEALTHY —
+        // the circuit breaker has opened on all of them (repeated connect
+        // failures), so the pool has nothing that can actually serve the request.
+        //
+        // backends_for() deliberately returns unhealthy handles as last-resort
+        // retry candidates rather than an empty list, which meant this case never
+        // reached the overflow check: resolve() returned Ok(Some(dead_backends)),
+        // the proxy tried them, they all failed, and the caller got
+        // "all LLM backends unavailable" — with a configured, healthy OpenRouter
+        // offload sitting right there unused. The offload existed only for the
+        // saturation case and did nothing for the outage case, which is the one
+        // where it matters most.
+        //
+        // This is NOT the removed unknown-model catch-all: it only fires for a
+        // model that HAS local backends configured, i.e. one we deliberately
+        // host. An unlisted/typo'd model still gets an empty pool and the hard
+        // error below, so no external bill can be run up on a model we do not
+        // serve.
+        let all_unhealthy = backends.iter().all(|h| !h.is_healthy());
+        if (all_at_roof || all_unhealthy) && !st.llm_pool.openrouter_url.is_empty() {
             tracing::warn!(
-                "llm resolve: model={:?} all {} local backends at concurrency \
-                 roof — overflowing to OpenRouter",
+                "llm resolve: model={:?} all {} local backends {} — overflowing to OpenRouter",
                 model,
-                backends.len()
+                backends.len(),
+                if all_unhealthy { "UNHEALTHY" } else { "at concurrency roof" }
             );
             return Ok(None); // caller will proxy to openrouter_url
         }
@@ -434,13 +476,32 @@ async fn proxy_json(
         let upstream = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                handle.on_connect_err();
-                tracing::warn!("llm {method} {path} → {} connect failed: {e}", handle.url);
-                last_err = Some((
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "detail": "upstream LLM unreachable" })),
-                )
-                    .into_response());
+                // Distinguish SLOW from BROKEN. `st.http` carries a total-request
+                // timeout, and a large prefill on the GB10 can legitimately exceed
+                // it. Charging that to the circuit breaker marks a healthy backend
+                // dead after 3 slow requests, which then diverts everything —
+                // including work it could still serve — and re-plays each timed-out
+                // request against the next backend from scratch. Only a genuine
+                // connect/transport failure opens the circuit.
+                if e.is_timeout() {
+                    tracing::warn!(
+                        "llm {method} {path} → {} timed out (slow, not unhealthy)",
+                        handle.url
+                    );
+                    last_err = Some((
+                        StatusCode::GATEWAY_TIMEOUT,
+                        Json(json!({ "detail": "upstream LLM timed out" })),
+                    )
+                        .into_response());
+                } else {
+                    handle.on_connect_err();
+                    tracing::warn!("llm {method} {path} → {} connect failed: {e}", handle.url);
+                    last_err = Some((
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "detail": "upstream LLM unreachable" })),
+                    )
+                        .into_response());
+                }
                 continue; // try next backend
             }
         };
@@ -479,6 +540,19 @@ async fn proxy_json(
                     .into_response()
             }
         };
+    }
+
+    // Every local backend failed. Try the configured OpenRouter offload before
+    // reporting an outage — same reasoning as the streaming path.
+    let model = body.and_then(model_of);
+    if offload_allowed(
+        &st.llm_pool.openrouter_url,
+        &st.settings.llm_openrouter_model_map,
+        model.as_deref(),
+    ) {
+        tracing::warn!("llm {path}: all local backends unreachable — falling back to OpenRouter");
+        let rewritten = body.map(|b| rewrite_model_for_openrouter(st, b));
+        return proxy_json_openrouter(st, method, path, rewritten.as_ref()).await;
     }
 
     last_err.unwrap_or_else(|| {
@@ -536,7 +610,37 @@ async fn proxy_stream(
         let url = format!("{}{path}", handle.url);
         let req = add_auth(st, st.http_stream.post(&url).json(body));
 
-        let upstream = match req.send().await {
+        // TTFB GUARD. vLLM withholds response headers until prefill completes, so
+        // awaiting the headers IS waiting for the first token. A large transcript
+        // (the turn right after an agent or a shell command) can spend well over a
+        // minute there while the backend is perfectly healthy and nowhere near its
+        // concurrency roof — so neither the health check nor the roof overflow
+        // fires, and the client simply times out with nothing to show.
+        //
+        // Nothing has been written to the client yet at this point, so the request
+        // can still be re-routed transparently. Give up on the local backend and
+        // let the caller reach OpenRouter instead.
+        let ttfb = st.settings.llm_local_ttfb_timeout_s;
+        let send_result = if ttfb > 0 {
+            match tokio::time::timeout(Duration::from_secs(ttfb), req.send()).await {
+                Ok(r) => r,
+                Err(_) => {
+                    // NOT on_connect_err: the backend is not broken, it is slow.
+                    // Tripping the circuit here would mark a healthy GB10 dead.
+                    tracing::warn!(
+                        "llm stream POST {path} → {} produced no response headers in {ttfb}s \
+                         (prefill stall) — abandoning local backend",
+                        handle.url
+                    );
+                    drop(guard);
+                    return stream_openrouter_fallback(st, path, body, "local prefill stall").await;
+                }
+            }
+        } else {
+            req.send().await
+        };
+
+        let upstream = match send_result {
             Ok(r) => r,
             Err(e) => {
                 handle.on_connect_err();
@@ -556,7 +660,7 @@ async fn proxy_stream(
             let code = upstream.status().as_u16();
             let text = upstream.text().await.unwrap_or_default();
             let text: String = text.chars().take(1024).collect();
-            let frame = format!("data: {}\n\n", json!({ "error": text, "status": code }));
+            let frame = format!("data: {}\n\ndata: [DONE]\n\n", json!({ "error": text, "status": code }));
             return sse_response(Body::from(frame));
         }
 
@@ -597,9 +701,45 @@ async fn proxy_stream(
         return sse_response(Body::from_stream(stream));
     }
 
-    // All backends failed at connect.
-    let frame = format!("data: {}\n\n", json!({ "error": "all LLM backends unavailable" }));
-    sse_response(Body::from(frame))
+    // Every local backend failed to connect. Before surfacing an outage, try the
+    // OpenRouter offload — it is configured precisely so a dead on-prem fleet is
+    // not a user-visible outage. Nothing has been written to the client yet.
+    stream_openrouter_fallback(st, path, body, "all local backends unreachable").await
+}
+
+/// Last-resort OpenRouter hop for the streaming path, used when the local pool
+/// cannot serve the request (unreachable, or stalled in prefill).
+///
+/// Refuses to invent an offload for a model we do not deliberately host: the
+/// model must be present in `llm_openrouter_model_map`. That map is the operator's
+/// explicit statement of "this local model has this OpenRouter equivalent", and
+/// gating on it keeps the removed unknown-model catch-all from creeping back in —
+/// an unlisted or typo'd id still gets an honest error instead of an external bill.
+async fn stream_openrouter_fallback(
+    st: &AppState,
+    path: &str,
+    body: &Value,
+    why: &str,
+) -> Response {
+    let model = model_of(body);
+    if !offload_allowed(
+        &st.llm_pool.openrouter_url,
+        &st.settings.llm_openrouter_model_map,
+        model.as_deref(),
+    ) {
+        tracing::warn!(
+            "llm stream {path}: {why} and no OpenRouter offload is configured for model={:?}",
+            model_of(body)
+        );
+        let frame = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({ "error": format!("all LLM backends unavailable ({why})") })
+        );
+        return sse_response(Body::from(frame));
+    }
+    tracing::warn!("llm stream {path}: {why} — falling back to OpenRouter");
+    let rewritten = rewrite_model_for_openrouter(st, body);
+    proxy_stream_openrouter(st, path, &rewritten).await
 }
 
 async fn proxy_stream_openrouter(st: &AppState, path: &str, body: &Value) -> Response {
@@ -640,12 +780,12 @@ async fn proxy_stream_openrouter(st: &AppState, path: &str, body: &Value) -> Res
         Ok(r) => {
             let code = r.status().as_u16();
             let text = r.text().await.unwrap_or_default();
-            let frame = format!("data: {}\n\n", json!({ "error": text, "status": code }));
+            let frame = format!("data: {}\n\ndata: [DONE]\n\n", json!({ "error": text, "status": code }));
             sse_response(Body::from(frame))
         }
         Err(e) => {
             tracing::warn!("openrouter stream {path} failed: {e}");
-            let frame = format!("data: {}\n\n", json!({ "error": "openrouter unreachable" }));
+            let frame = format!("data: {}\n\ndata: [DONE]\n\n", json!({ "error": "openrouter unreachable" }));
             sse_response(Body::from(frame))
         }
     }
@@ -945,5 +1085,62 @@ mod frame_boundary_tests {
         fb.observe(b"data: partial");
         fb.observe(b"");
         assert!(!fb.at_boundary());
+    }
+}
+
+#[cfg(test)]
+mod offload_policy_tests {
+    use super::offload_allowed;
+    use std::collections::HashMap;
+
+    fn map() -> HashMap<String, String> {
+        let mut m = HashMap::new();
+        m.insert("deepseek-v4-flash".to_string(), "deepseek/deepseek-v4-flash-0731".to_string());
+        m
+    }
+
+    const OR: &str = "https://openrouter.ai/api";
+
+    /// The deliberately-hosted model with a configured equivalent may offload.
+    #[test]
+    fn mapped_model_may_offload() {
+        assert!(offload_allowed(OR, &map(), Some("deepseek-v4-flash")));
+    }
+
+    /// The removed unknown-model catch-all must NOT come back through the
+    /// fallback door. An unlisted or typo'd id is an error, never a bill.
+    #[test]
+    fn unmapped_model_may_not_offload() {
+        assert!(!offload_allowed(OR, &map(), Some("totally-nonexistent-model-xyz")));
+        assert!(!offload_allowed(OR, &map(), Some("deepseek-v4-flashh")));
+        assert!(!offload_allowed(OR, &map(), Some("kimi-k3")));
+    }
+
+    /// Claude ids never reach here (resolve() refuses them earlier), but the
+    /// policy must independently refuse them too — defence in depth against a
+    /// pooled-account model being billed externally.
+    #[test]
+    fn claude_model_may_not_offload() {
+        assert!(!offload_allowed(OR, &map(), Some("claude-sonnet-5")));
+        assert!(!offload_allowed(OR, &map(), Some("claude-opus-5")));
+    }
+
+    /// No OpenRouter configured: never offload, whatever the model.
+    #[test]
+    fn no_openrouter_url_means_no_offload() {
+        assert!(!offload_allowed("", &map(), Some("deepseek-v4-flash")));
+    }
+
+    /// A body with no model cannot be offloaded — we would not know what to ask for.
+    #[test]
+    fn missing_model_may_not_offload() {
+        assert!(!offload_allowed(OR, &map(), None));
+    }
+
+    /// An empty map disables the fallback entirely, which is the safe default
+    /// for a deployment that has not opted in.
+    #[test]
+    fn empty_map_disables_offload() {
+        assert!(!offload_allowed(OR, &HashMap::new(), Some("deepseek-v4-flash")));
     }
 }
