@@ -88,6 +88,26 @@ fn wants_stream(body: &Value) -> bool {
     matches!(body.get("stream"), Some(Value::Bool(true)))
 }
 
+/// Rewrite `model` per `llm_openrouter_model_map` before forwarding to
+/// OpenRouter. Local pool ids (e.g. `deepseek-v4-flash`) are not valid
+/// OpenRouter ids; sending them verbatim 400s there. Only applied on the
+/// OpenRouter path — local-backend requests never see this. A model not in
+/// the map (kimi-k3, GLM-5.2, an already-OpenRouter-shaped id) passes through
+/// unchanged, since those are already the correct external id.
+fn rewrite_model_for_openrouter(st: &AppState, body: &Value) -> Value {
+    let Some(local) = model_of(body) else {
+        return body.clone();
+    };
+    let Some(or_id) = st.settings.llm_openrouter_model_map.get(&local) else {
+        return body.clone();
+    };
+    let mut b = body.clone();
+    if let Value::Object(map) = &mut b {
+        map.insert("model".into(), Value::String(or_id.clone()));
+    }
+    b
+}
+
 fn require_object(body: Value) -> Result<Value, ApiError> {
     if body.is_object() {
         Ok(body)
@@ -588,7 +608,10 @@ async fn dispatch_json(
         }
         Ok(None) => match resolve(st, model_of(body).as_deref()) {
             Err(e) => e.into_response(),
-            Ok(None) => proxy_json_openrouter(st, method, path, Some(body)).await,
+            Ok(None) => {
+                let body = rewrite_model_for_openrouter(st, body);
+                proxy_json_openrouter(st, method, path, Some(&body)).await
+            }
             Ok(Some(backends)) => proxy_json(st, &backends, method, path, Some(body)).await,
         },
     }
@@ -607,7 +630,10 @@ async fn dispatch_stream(
         Ok(Some(peer)) => proxy_stream_peer(st, &peer, path, body, &origin_of(ident)).await,
         Ok(None) => match resolve(st, model_of(body).as_deref()) {
             Err(e) => e.into_response(),
-            Ok(None) => proxy_stream_openrouter(st, path, body).await,
+            Ok(None) => {
+                let body = rewrite_model_for_openrouter(st, body);
+                proxy_stream_openrouter(st, path, &body).await
+            }
             Ok(Some(backends)) => proxy_stream(st, &backends, path, body).await,
         },
     }

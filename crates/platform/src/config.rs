@@ -178,6 +178,13 @@ pub struct Settings {
     /// Lets kimi-k3 (direct Moonshot, `llm_api_key`) and GLM-5.2 (OpenRouter,
     /// `llm_openrouter_key`) share the same lumid-llm instance without a key conflict.
     pub llm_openrouter_key: String,
+    /// Model-id rewrites applied ONLY on the OpenRouter overflow/catch-all path
+    /// (`LUMID_LLM_OPENROUTER_MODEL_MAP`, format `local_id=openrouter_id;…`).
+    /// The local pool serves models under our own short names (e.g.
+    /// `deepseek-v4-flash`), which are not valid OpenRouter ids — forwarding
+    /// them verbatim 400s at OpenRouter. Local-backend requests never consult
+    /// this map; it only rewrites the id in the two `proxy_*_openrouter` calls.
+    pub llm_openrouter_model_map: std::collections::HashMap<String, String>,
     /// Optional bearer for upstream LLM calls made by the agent loop. When
     /// non-empty, the platform injects `Authorization: Bearer <key>` on the
     /// requests it originates from the agent loop. The `/v1/*` proxy does NOT
@@ -352,6 +359,12 @@ impl Settings {
                 .trim_end_matches('/')
                 .to_string(),
             llm_openrouter_key: env_str("LLM_OPENROUTER_KEY", ""),
+            llm_openrouter_model_map: env_str("LLM_OPENROUTER_MODEL_MAP", "")
+                .split(';')
+                .filter_map(|e| e.trim().split_once('='))
+                .map(|(local, or)| (local.trim().to_string(), or.trim().to_string()))
+                .filter(|(local, or)| !local.is_empty() && !or.is_empty())
+                .collect(),
             llm_api_key: env_str("LLM_API_KEY", ""),
             user_schemas: env_str("USER_SCHEMAS", "")
                 .split(',')
