@@ -349,10 +349,14 @@ fn resolve(
         }
         return Ok(Some(backends));
     }
-    // Unknown explicit model → OpenRouter catch-all.
-    if model.is_some() && !st.llm_pool.openrouter_url.is_empty() {
-        return Ok(None); // caller will proxy to openrouter_url
-    }
+    // An explicit model with NO local backend at all is refused, not sent to
+    // OpenRouter. A blanket "unknown model -> catch-all" was tried during the
+    // gx10-db5e outage and reverted on operator instruction: it silently bills
+    // ANY typo'd or unlisted model id to the metered OpenRouter account, and an
+    // outage (0 healthy local backends) would 502 quietly as a real response
+    // instead of loudly as an error. OpenRouter is reached ONLY via the bounded
+    // roof-overflow above (a KNOWN, configured model whose local backends are
+    // all saturated) — never for a model absent from `llm_backends` entirely.
     Err(ApiError::Unavailable(
         "LLM backend not configured (LUMID_LLM_BACKEND_URL is empty)".into(),
     ))
