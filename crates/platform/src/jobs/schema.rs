@@ -299,6 +299,19 @@ BEGIN
     ALTER TABLE jobs.jobs ADD COLUMN admitted_at timestamptz;
   END IF;
 END
+$jobs$;
+
+DO $jobs$
+BEGIN
+  -- Jobs sent through lum.id's Fleet API (fleet.rs): its id, whether the job
+  -- waits in a Fleet line, and a back-off after lum.id said 429.
+  IF to_regclass('jobs.jobs') IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM pg_attribute
+        WHERE attrelid = to_regclass('jobs.jobs')
+          AND attname = 'fleet' AND NOT attisdropped) THEN
+    ALTER TABLE jobs.jobs ADD COLUMN fleet jsonb;
+  END IF;
+END
 $jobs$;";
 
 /// Every relation [`JOBS_DDL`] creates, in creation order.
@@ -377,9 +390,9 @@ mod tests {
     #[test]
     fn every_relation_has_one_guarded_create() {
         let blocks = blocks();
-        // schema block + one per relation + the provenance.runs and
-        // jobs.jobs.admitted_at column blocks
-        assert_eq!(blocks.len(), JOBS_RELATIONS.len() + 3);
+        // schema block + one per relation + the provenance.runs,
+        // jobs.jobs.admitted_at and jobs.jobs.fleet column blocks
+        assert_eq!(blocks.len(), JOBS_RELATIONS.len() + 4);
         for rel in JOBS_RELATIONS {
             let n = blocks
                 .iter()

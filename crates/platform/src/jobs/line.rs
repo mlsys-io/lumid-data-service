@@ -20,6 +20,10 @@
 //!   per-person running limit, for that person.
 //! - **Sandbox jobs** skip this line: sandbox-control puts a GPU sandbox in the
 //!   GPU sandbox line itself, and a job is admitted once.
+//! - **Jobs sent through lum.id's Fleet API** (`fleet.rs`) leave this line once
+//!   lum.id puts them in a Fleet line (`fleet.lined`), waiting or admitted
+//!   there, so they are counted once. A job lum.id refused with 429 (or could
+//!   not take) waits here again, not admitted before its back-off ends.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -114,6 +118,9 @@ pub struct Item {
     pub owner: String,
     /// Holds a slot: submitted, running, or admitted and being handed over.
     pub running: bool,
+    /// Waiting, but lum.id's Fleet API asked the hub to wait before sending it
+    /// again (429, or unavailable): skipped by `admit` until the back-off ends.
+    pub backoff: bool,
 }
 
 fn limit_of(s: &Supply, quotas: &HashMap<String, i64>, owner: &str) -> i64 {
@@ -132,7 +139,7 @@ pub fn admit(items: &[Item], s: &Supply, quotas: &HashMap<String, i64>) -> Vec<U
         *running.entry(it.owner.as_str()).or_default() += 1;
     }
     let mut out = vec![];
-    for it in items.iter().filter(|i| !i.running) {
+    for it in items.iter().filter(|i| !i.running && !i.backoff) {
         let lim = limit_of(s, quotas, &it.owner);
         if lim > 0 && running.get(it.owner.as_str()).copied().unwrap_or(0) >= lim {
             continue; // at their own quota: the next person goes ahead
@@ -148,7 +155,8 @@ pub fn admit(items: &[Item], s: &Supply, quotas: &HashMap<String, i64>) -> Vec<U
 }
 
 /// Where a waiting job stands: (position, why it is held — "paused" ·
-/// "your_quota" · "full" · "behind"). `None` when it is not waiting.
+/// "fleet_backoff" · "your_quota" · "full" · "behind"). `None` when it is not
+/// waiting.
 pub fn standing(
     items: &[Item],
     s: &Supply,
@@ -163,6 +171,8 @@ pub fn standing(
         + 1;
     let held = if s.paused {
         "paused"
+    } else if me.backoff {
+        "fleet_backoff"
     } else {
         let mine = items
             .iter()
@@ -193,6 +203,10 @@ pub fn words(pos: usize, held: &str, s: &Supply) -> String {
             s.title
         ),
         "full" => format!("#{pos} in line for {} · all slots are in use", s.title),
+        "fleet_backoff" => format!(
+            "#{pos} in line for {} · lum.id's Fleet line asked the hub to wait",
+            s.title
+        ),
         _ => format!("#{pos} in line for {}", s.title),
     }
 }
@@ -222,6 +236,8 @@ async fn load<C: tokio_postgres::GenericClient>(c: &C, st: &AppState) -> anyhow:
         "SELECT job_id, owner_sub, app, runtime, site, status, runtime_ref,
                 to_char(created_at AT TIME ZONE 'UTC', {TS}) AS arrived,
                 to_char(admitted_at AT TIME ZONE 'UTC', {TS}) AS admitted,
+                COALESCE(fleet->>'lined' = 'true', false) AS fleet_lined,
+                COALESCE((fleet->>'retry_at')::timestamptz > now(), false) AS fleet_backoff,
                 CASE WHEN admitted_at IS NULL THEN NULL
                      ELSE extract(epoch FROM now() - admitted_at)::bigint END AS admitted_secs
            FROM jobs.jobs
@@ -237,6 +253,9 @@ async fn load<C: tokio_postgres::GenericClient>(c: &C, st: &AppState) -> anyhow:
         if !in_line(st, &runtime, site.as_deref()) {
             continue;
         }
+        if r.get::<_, bool>("fleet_lined") {
+            continue; // counted in lum.id's Fleet line (fleet.rs)
+        }
         let status: String = r.get("status");
         let admitted: Option<String> = r.get("admitted");
         let rref: Option<String> = r.get("runtime_ref");
@@ -247,6 +266,7 @@ async fn load<C: tokio_postgres::GenericClient>(c: &C, st: &AppState) -> anyhow:
                 job_id: r.get("job_id"),
                 owner: r.get("owner_sub"),
                 running: !planned || admitted.is_some(),
+                backoff: planned && admitted.is_none() && r.get::<_, bool>("fleet_backoff"),
             },
             app: r.get("app"),
             runtime,
@@ -469,7 +489,12 @@ pub async fn describe(st: &AppState, job: &Value) -> Option<Value> {
     let q = quotas(&**c).await;
     let s = supply_now();
     let (pos, held) = standing(&items, &s, &q, job_id)?;
-    Some(json!({"position": pos, "held": held, "words": words(pos, held, &s)}))
+    let said = match held {
+        "fleet_backoff" => super::fleet::backoff_words(&job["fleet"]),
+        _ => None,
+    };
+    let words = said.unwrap_or_else(|| words(pos, held, &s));
+    Some(json!({"position": pos, "held": held, "words": words}))
 }
 
 #[cfg(test)]
@@ -481,6 +506,7 @@ mod tests {
             job_id: Uuid::from_u128(n),
             owner: owner.into(),
             running,
+            backoff: false,
         }
     }
 
@@ -582,6 +608,21 @@ mod tests {
             Some((2, "behind"))
         );
         assert_eq!(standing(&items, &s, &q, Uuid::from_u128(1)), None); // running
+    }
+
+    #[test]
+    fn a_job_in_fleet_backoff_waits_and_the_next_goes_ahead() {
+        let mut held = it(1, "a", false);
+        held.backoff = true;
+        let items = [held, it(2, "b", false)];
+        let s = sup(Some(1), 0);
+        assert_eq!(admit(&items, &s, &HashMap::new()), ids(&[2]));
+        let (pos, why) = standing(&items, &s, &HashMap::new(), Uuid::from_u128(1)).unwrap();
+        assert_eq!((pos, why), (1, "fleet_backoff"));
+        assert_eq!(
+            words(pos, why, &s),
+            "#1 in line for Data jobs · home hub · lum.id's Fleet line asked the hub to wait"
+        );
     }
 
     #[test]
