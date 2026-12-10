@@ -661,8 +661,9 @@ async fn refusals_quotas_mcp_openapi_and_probers() {
         "{v}"
     );
 
-    // Quota: at most N active jobs.
-    std::env::set_var("LUMID_JOBS_MAX_CONCURRENT", "2");
+    // Quota: a job over your running quota waits in line (planned); at most N
+    // of your jobs may wait. This hub dispatches nothing, so they all wait.
+    std::env::set_var("LUMID_JOBS_MAX_WAITING", "2");
     for i in 0..2 {
         let (s, v) = call(
             &app,
@@ -699,7 +700,7 @@ async fn refusals_quotas_mcp_openapi_and_probers() {
     )
     .await;
     assert_eq!(s, StatusCode::CREATED);
-    std::env::remove_var("LUMID_JOBS_MAX_CONCURRENT");
+    std::env::remove_var("LUMID_JOBS_MAX_WAITING");
     // Bob's list shows only Bob's jobs.
     let (_, v) = call(&app, "GET", "/jobs/v1/jobs", BOB, None, None).await;
     assert!(v["jobs"]

@@ -287,6 +287,18 @@ BEGIN
     ALTER TABLE provenance.runs ADD COLUMN job_id uuid;
   END IF;
 END
+$jobs$;
+
+DO $jobs$
+BEGIN
+  -- The data job line (line.rs): set when a planned job's turn comes.
+  IF to_regclass('jobs.jobs') IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM pg_attribute
+        WHERE attrelid = to_regclass('jobs.jobs')
+          AND attname = 'admitted_at' AND NOT attisdropped) THEN
+    ALTER TABLE jobs.jobs ADD COLUMN admitted_at timestamptz;
+  END IF;
+END
 $jobs$;";
 
 /// Every relation [`JOBS_DDL`] creates, in creation order.
@@ -365,8 +377,9 @@ mod tests {
     #[test]
     fn every_relation_has_one_guarded_create() {
         let blocks = blocks();
-        // schema block + one per relation + the provenance.runs column block
-        assert_eq!(blocks.len(), JOBS_RELATIONS.len() + 2);
+        // schema block + one per relation + the provenance.runs and
+        // jobs.jobs.admitted_at column blocks
+        assert_eq!(blocks.len(), JOBS_RELATIONS.len() + 3);
         for rel in JOBS_RELATIONS {
             let n = blocks
                 .iter()

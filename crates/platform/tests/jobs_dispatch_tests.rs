@@ -84,13 +84,31 @@ async fn stub_lumid() -> String {
             Json(json!({"data": {"token": format!("minted.{sub}"), "expires_at": "x"}})),
         )
     }
+    // The data job line (line.rs): no answer unless a test sets one, so the
+    // hub runs on its own defaults, as when lum.id has no line for it.
+    async fn warehouse_line(headers: HeaderMap, Json(b): Json<Value>) -> (StatusCode, Json<Value>) {
+        if headers.get("x-bridge-secret").and_then(|v| v.to_str().ok()) != Some(BRIDGE) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({})));
+        }
+        LINE_REPORTS.lock().unwrap().push(b);
+        match LINE_ANSWER.lock().unwrap().clone() {
+            Some(a) => (StatusCode::OK, Json(json!({"data": a}))),
+            None => (StatusCode::NOT_FOUND, Json(json!({}))),
+        }
+    }
     serve(
         Router::new()
             .route("/api/v1/identity/introspect", post(introspect))
-            .route("/api/v1/internal/mint-user-token", post(mint)),
+            .route("/api/v1/internal/mint-user-token", post(mint))
+            .route("/api/v1/internal/warehouse-line", post(warehouse_line)),
     )
     .await
 }
+
+/// What the stub lum.id answers the hub's line report with (None = 404).
+static LINE_ANSWER: Mutex<Option<Value>> = Mutex::new(None);
+/// The line reports the hub sent.
+static LINE_REPORTS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
 /// Lumilake: accepts a submit as the owner, fetches the job token from the hub,
 /// reads the job's data with it (as a worker would), reports status on GET.
@@ -740,4 +758,91 @@ async fn flowmesh_and_sandbox_dispatch_as_owner_with_the_full_binding() {
             "{runtime} read with the job token"
         );
     }
+}
+
+/// The data job line: lum.id's supply decides how many start, a waiting job
+/// says where it stands, the next starts when one ends, and a cancel made on
+/// lum.id's Services page reaches the hub.
+#[tokio::test]
+#[ignore = "requires a live Postgres; LUMID_JOBS_E2E=1 + DATABASE_URL"]
+async fn the_line_starts_jobs_in_turn_with_lumids_supply() {
+    let Some((st, hub, seen)) = boot().await else {
+        return;
+    };
+    // Earlier tests' jobs must not hold the line's one slot.
+    st.pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE jobs.jobs SET status = 'cancelled', ended_at = now()
+              WHERE status IN ('planned','submitted','running')",
+            &[],
+        )
+        .await
+        .unwrap();
+    let answer = |cancel: Value| {
+        json!({"line": true, "capacity": 1, "per_user_running": 1, "per_user_line": 16,
+               "paused": false, "title": "Data jobs · home hub", "cancel": cancel})
+    };
+    *LINE_ANSWER.lock().unwrap() = Some(answer(json!([])));
+    lumid_platform::jobs::line::pass(&st).await.unwrap(); // learns the supply
+    assert!(lumid_platform::jobs::line::supply_now().from_lumid);
+
+    let a = submit(&hub, "panel").await;
+    let aid = a["job_id"].as_str().unwrap().to_string();
+    wait_status(&hub, &aid, "submitted").await;
+
+    // B waits: one slot, and its owner's earlier job holds it.
+    let b = submit(&hub, "panel").await;
+    let bid = b["job_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let jb = job(&hub, &bid).await;
+    assert_eq!(jb["status"], "planned", "{jb}");
+    assert!(jb["admitted_at"].is_null(), "{jb}");
+    assert_eq!(jb["line"]["position"], 1, "{jb}");
+    assert_eq!(
+        jb["line"]["words"],
+        "waiting for your earlier data jobs to finish (#1 in line for Data jobs · home hub)"
+    );
+    // lum.id heard the line: A running, B waiting.
+    let last = LINE_REPORTS.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last["hub"], "home");
+    let state_of = |id: &str| {
+        last["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["job_id"] == id)
+            .map(|i| i["state"].clone())
+    };
+    assert_eq!(state_of(&aid), Some(json!("running")), "{last}");
+    assert_eq!(state_of(&bid), Some(json!("waiting")), "{last}");
+
+    // A ends → B's turn comes, without anyone asking.
+    seen.lock().unwrap().status = "completed".into();
+    lumid_platform::jobs::dispatch::reconcile_once(&st)
+        .await
+        .unwrap();
+    wait_status(&hub, &aid, "succeeded").await;
+    let jb = wait_status(&hub, &bid, "submitted").await;
+    assert!(!jb["admitted_at"].is_null(), "{jb}");
+    assert!(jb.get("line").is_none(), "{jb}");
+
+    // C waits behind B; the operator cancels it on lum.id; the next pass cancels it.
+    let c = submit(&hub, "panel").await;
+    let cid = c["job_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(job(&hub, &cid).await["status"], "planned");
+    *LINE_ANSWER.lock().unwrap() = Some(answer(
+        json!([{"job_id": cid, "words": "cancelled in line by the operator"}]),
+    ));
+    lumid_platform::jobs::line::pass(&st).await.unwrap();
+    wait_status(&hub, &cid, "cancelled").await;
+
+    // No line for this hub any more: back to the hub's own defaults.
+    *LINE_ANSWER.lock().unwrap() = Some(json!({"line": false}));
+    lumid_platform::jobs::line::pass(&st).await.unwrap();
+    assert!(!lumid_platform::jobs::line::supply_now().from_lumid);
+    *LINE_ANSWER.lock().unwrap() = None;
 }
