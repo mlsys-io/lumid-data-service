@@ -339,7 +339,8 @@ pub struct Settings {
     /// `LUMID_DATA_FLEET_VIA_IDENTITY` — send fleet-bound jobs (Lumilake,
     /// FlowMesh) that declare no data through lum.id's Fleet API
     /// (`POST /api/v1/me/fleet/jobs` on `bridge_url`), so they wait once, in
-    /// the Fleet line. Default on; `false` keeps every job on the direct path.
+    /// the Fleet line. Default OFF until lum.id forwards a job's data binding
+    /// (through lum.id a job loses its scoped data token); `true` turns it on.
     pub fleet_via_identity: bool,
     /// `LUMID_JOBS_SITES_JSON` — candidate compute sites for the planner
     /// (`[{site, runtimes, ext_egress?, cached_models?}]`).
@@ -556,12 +557,12 @@ impl Settings {
             bridge_url: env_var("BRIDGE_URL")
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| env_str("AUTH_URL", "https://lum.id")),
-            fleet_via_identity: !matches!(
-                env_str("DATA_FLEET_VIA_IDENTITY", "true")
+            fleet_via_identity: matches!(
+                env_str("DATA_FLEET_VIA_IDENTITY", "false")
                     .trim()
                     .to_lowercase()
                     .as_str(),
-                "0" | "false" | "no" | "off"
+                "1" | "true" | "yes" | "on"
             ),
             jobs_instance: env_var("JOBS_INSTANCE")
                 .filter(|s| !s.trim().is_empty())

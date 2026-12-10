@@ -365,6 +365,7 @@ async fn boot() -> Option<(AppState, String, Shared)> {
     .await;
     let url = reqwest::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
     let mut s = Settings::from_env();
+    s.fleet_via_identity = true;
     s.db_host = url.host_str().unwrap().into();
     s.db_port = url.port().unwrap_or(5432);
     s.db_user = url.username().into();
@@ -968,7 +969,7 @@ async fn fleet_bound_jobs_go_through_lumids_fleet_api() {
     let Some((st, hub, seen)) = boot().await else {
         return;
     };
-    assert!(st.settings.fleet_via_identity, "on by default");
+    assert!(st.settings.fleet_via_identity, "turned on for this test");
     st.pool
         .get()
         .await

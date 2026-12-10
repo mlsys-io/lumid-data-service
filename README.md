@@ -221,7 +221,7 @@ Unreachable or 502/503/504: the same, failed after 5 tries in a row. Any other r
 
 A job that **declares data keeps the direct path**: lum.id's Fleet API keeps `lumid_job` on its own
 row and never sends it upstream, so the runtime would read with its server-wide token instead of
-the job's scoped one. `LUMID_DATA_FLEET_VIA_IDENTITY=false` (default `true`) sends every job direct.
+the job's scoped one. `LUMID_DATA_FLEET_VIA_IDENTITY=true` turns this on (default `false`: off until lum.id forwards a job's data binding, since through lum.id a job loses its scoped data token).
 
 ## Hub-to-hub sync (jobs registry)
 Federated data hubs (`home` = the entrance, `nus`, …) share the **jobs registry**, each hub's

@@ -8,7 +8,7 @@
 //!
 //! - **Who:** a 15-minute owner token minted with audience `lumid-identity`
 //!   (lum.id's own API refuses the runtime audiences the direct path mints).
-//! - **Which jobs:** `LUMID_DATA_FLEET_VIA_IDENTITY` (default on), runtime
+//! - **Which jobs:** `LUMID_DATA_FLEET_VIA_IDENTITY` (default off, until lum.id forwards a job's data binding), runtime
 //!   `lumilake` or `flowmesh`, a payload the Fleet API can carry (one YAML
 //!   workflow), and **no declared data-plane source**. lum.id's Fleet API keeps
 //!   `lumid_job` on its row and never sends it upstream, so the runtime would get
