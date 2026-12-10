@@ -209,7 +209,7 @@ pub async fn serve(parts: ServeParts) -> anyhow::Result<()> {
         // this process issued and is blind to other clients on the same GPU.
         pool.clone().start_queue_scraper(http.clone());
         tracing::info!(
-            "llm pool: {} unique backend(s)",
+            "llm pool: {} backend(s), one per (url, model)",
             pool.all.len()
         );
         pool
