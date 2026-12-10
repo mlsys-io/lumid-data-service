@@ -10,10 +10,13 @@
 //!
 //!  2. **Local backend pool (LLM backend pool) — the local-selection path.**
 //!     When `LUMID_LLM_FEDERATE` is NOT set, requests route through the
-//!     health-aware, least-loaded `BackendPool`. Non-streaming endpoints retry
-//!     across backends on connect failure or HTTP 503; streaming retries on
-//!     connect failure only (once the first byte is in flight we can't replay
-//!     the SSE stream). An unknown explicit model falls through to the
+//!     health-aware, least-loaded `BackendPool`. Endpoints retry across
+//!     backends on connect failure or HTTP 503 (once an upstream's first byte
+//!     is in flight we can't replay an SSE stream). Streams send their SSE
+//!     headers and keepalives at once, before any upstream answers; a later
+//!     failure arrives as an SSE `event: error`. A relay fair-line refusal
+//!     (503 "LLM busy …") is not a backend fault: non-stream it becomes 429 +
+//!     `Retry-After`. An unknown explicit model falls through to the
 //!     OpenRouter catch-all when configured.
 //!
 //! | path                            | shape       | streaming |
@@ -280,6 +283,127 @@ fn sse_response(body: Body) -> Response {
         .header(header::CACHE_CONTROL, "no-cache")
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+// ─────────────────────────────────────────── relay line refusals
+
+/// The SoC relay's fair-line refusal: HTTP 503 + `Retry-After: <s>` + JSON
+/// `{"error":"LLM busy: #N in line, about M s","line":{...}}`.
+///
+/// It is NOT backend ill-health: the relay is up and saying "the pool is full
+/// and you waited your turn's limit". So it never feeds the circuit breaker
+/// (three of them used to open the circuit for every model behind the relay),
+/// and the caller hears the relay's own words instead of "all LLM backends
+/// unavailable".
+#[derive(Debug, Clone)]
+struct RelayRefusal {
+    /// The relay's sentence, verbatim ("LLM busy: #3 in line, about 40 s").
+    words: String,
+    /// The relay's `Retry-After` header value, verbatim (seconds).
+    retry_after: Option<String>,
+    /// The relay's `line` object (capacity / busy / waiting), if any.
+    line: Option<Value>,
+}
+
+/// Prefix the relay puts on a fair-line refusal. Anything else on a 503 is
+/// treated as ordinary overload (breaker-counted), as before.
+const RELAY_BUSY_PREFIX: &str = "LLM busy";
+
+/// Recognise a relay refusal from a 503's `Retry-After` header and body.
+fn parse_relay_refusal(
+    status: u16,
+    retry_after: Option<&str>,
+    body: &[u8],
+) -> Option<RelayRefusal> {
+    if status != 503 {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let words = v.get("error")?.as_str()?;
+    if !words.starts_with(RELAY_BUSY_PREFIX) {
+        return None;
+    }
+    Some(RelayRefusal {
+        words: words.to_string(),
+        retry_after: retry_after
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        line: v.get("line").cloned(),
+    })
+}
+
+fn retry_after_of(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+/// `/v1/messages*` speaks Anthropic, whose errors are
+/// `{"type":"error","error":{"type":..,"message":..}}`.
+fn is_anthropic_route(path: &str) -> bool {
+    path.starts_with("/v1/messages")
+}
+
+/// Error body for a refusal (non-stream 429, and the stream error event).
+fn refusal_body(path: &str, r: &RelayRefusal) -> Value {
+    let mut v = if is_anthropic_route(path) {
+        json!({ "type": "error", "error": { "type": "rate_limit_error", "message": r.words } })
+    } else {
+        json!({ "error": r.words, "detail": r.words })
+    };
+    if let Some(line) = &r.line {
+        v["line"] = line.clone();
+    }
+    if let Some(s) = r.retry_after.as_deref().and_then(|s| s.parse::<u64>().ok()) {
+        v["retry_after_s"] = json!(s);
+    }
+    v
+}
+
+/// A non-stream relay refusal → HTTP 429 with the relay's `Retry-After` and
+/// words.
+fn refusal_response(path: &str, r: &RelayRefusal) -> Response {
+    let mut resp = (StatusCode::TOO_MANY_REQUESTS, Json(refusal_body(path, r))).into_response();
+    if let Some(v) = r
+        .retry_after
+        .as_deref()
+        .and_then(|s| s.parse::<axum::http::HeaderValue>().ok())
+    {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
+}
+
+/// An SSE `event: error` frame. Streams send their 200 + headers before the
+/// upstream has answered (see `proxy_stream`), so a later failure can only be
+/// told in-band. OpenAI-shaped routes keep the `{"error": <text>, "status": N}`
+/// body earlier error frames used; `/v1/messages` gets Anthropic's shape.
+fn sse_error_frame(path: &str, status: u16, message: &str) -> Bytes {
+    let v = if is_anthropic_route(path) {
+        let kind = match status {
+            429 => "rate_limit_error",
+            404 => "not_found_error",
+            400..=499 => "invalid_request_error",
+            _ => "api_error",
+        };
+        json!({ "type": "error", "error": { "type": kind, "message": message } })
+    } else {
+        json!({ "error": message, "status": status })
+    };
+    Bytes::from(format!("event: error\ndata: {v}\n\n"))
+}
+
+/// `sse_error_frame` for a relay refusal: the relay's words, line and wait.
+fn sse_refusal_frame(path: &str, r: &RelayRefusal) -> Bytes {
+    let mut v = refusal_body(path, r);
+    if !is_anthropic_route(path) {
+        if let Some(o) = v.as_object_mut() {
+            o.remove("detail");
+            o.insert("status".into(), json!(429));
+        }
+    }
+    Bytes::from(format!("event: error\ndata: {v}\n\n"))
 }
 
 /// The caller's origin identity for a forwarded (federated) `/v1/*` request,
@@ -730,6 +854,7 @@ async fn proxy_json(
     or_permitted: bool,
 ) -> Response {
     let mut last_err: Option<Response> = None;
+    let mut refusal: Option<RelayRefusal> = None;
 
     for handle in backends {
         let _guard = handle.acquire();
@@ -756,9 +881,17 @@ async fn proxy_json(
 
         let status = upstream.status();
         if status.as_u16() == 503 {
+            let retry_after = retry_after_of(&upstream);
+            let bytes = upstream.bytes().await.unwrap_or_default();
+            if let Some(r) = parse_relay_refusal(503, retry_after.as_deref(), &bytes) {
+                // A fair-line refusal, not ill-health: no breaker strike.
+                tracing::info!("llm {method} {path} → {} refused: {}", handle.label(), r.words);
+                refusal = Some(r);
+                continue;
+            }
             // Overloaded — try next backend before giving up.
             handle.on_connect_err();
-            tracing::warn!("llm {method} {path} → {} 503, retrying", handle.url);
+            tracing::warn!("llm {method} {path} → {} 503, retrying", handle.label());
             last_err = Some((
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "detail": "upstream LLM overloaded" })),
@@ -820,6 +953,9 @@ async fn proxy_json(
         }
     }
 
+    if let Some(r) = refusal {
+        return refusal_response(path, &r);
+    }
     last_err.unwrap_or_else(|| {
         (
             StatusCode::BAD_GATEWAY,
@@ -900,24 +1036,112 @@ async fn proxy_stream(
     body: &Value,
     or_permitted: bool,
 ) -> Response {
-    let path_owned = path.to_string();
-    for handle in backends {
+    // HEADERS FIRST (2026-12-11). This used to await the upstream's response
+    // headers before answering the client, and keepalives started only after.
+    // The SoC relay holds a request in its fair line for up to 5 min before it
+    // sends a single byte, so the client saw a silent socket and its idle
+    // timeout fired first. Now the 200 + `text/event-stream` headers and a
+    // keepalive comment go out at once, keepalives continue every
+    // KEEPALIVE_INTERVAL_S while we wait, and the upstream stream is spliced in
+    // when it answers. A failure after that point can only be told in-band:
+    // an SSE `event: error` (see `sse_error_frame`).
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+    tokio::spawn(stream_upstream(
+        st.clone(),
+        backends.to_vec(),
+        path.to_string(),
+        body.clone(),
+        or_permitted,
+        tx,
+    ));
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|b| (Ok::<Bytes, std::convert::Infallible>(b), rx))
+    });
+    sse_response(Body::from_stream(stream))
+}
+
+/// Await `fut`, sending a keepalive comment to the client on every `ka` tick
+/// meanwhile. `None` when the client has gone (a send failed): the caller
+/// returns, dropping `fut`, which cancels the upstream request — so a caller
+/// who hung up also leaves the relay's line instead of holding a ticket.
+async fn with_keepalive<F: std::future::Future>(
+    fut: F,
+    ka: &mut tokio::time::Interval,
+    tx: &tokio::sync::mpsc::UnboundedSender<Bytes>,
+) -> Option<F::Output> {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            out = &mut fut => return Some(out),
+            _ = ka.tick() => {
+                if tx.send(Bytes::from_static(KEEPALIVE_FRAME)).is_err() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// The body of a streaming request, run as a task behind an already-sent SSE
+/// response (see `proxy_stream`). Tries backends in order, retrying on connect
+/// failure, 503, or a relay refusal — all before any data byte has reached the
+/// client, so a retry is invisible. Once a backend answers 2xx its stream is
+/// spliced in and no retry is possible.
+async fn stream_upstream(
+    st: AppState,
+    backends: Vec<std::sync::Arc<crate::llm_pool::BackendHandle>>,
+    path: String,
+    body: Value,
+    or_permitted: bool,
+    tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
+) {
+    // First byte NOW: some proxies hold response headers until body bytes flow.
+    if tx.send(Bytes::from_static(KEEPALIVE_FRAME)).is_err() {
+        return;
+    }
+    let mut ka = interval(Duration::from_secs(KEEPALIVE_INTERVAL_S));
+    ka.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ka.tick().await;
+
+    let mut refusal: Option<RelayRefusal> = None;
+    for handle in &backends {
         let guard = handle.acquire();
         let url = format!("{}{path}", handle.url);
-        let req = add_auth(st, st.http_stream.post(&url).json(body));
+        let req = add_auth(&st, st.http_stream.post(&url).json(&body));
 
-        let upstream = match req.send().await {
+        let Some(sent) = with_keepalive(req.send(), &mut ka, &tx).await else {
+            return; // client gone while we waited
+        };
+        let upstream = match sent {
             Ok(r) => r,
             Err(e) => {
                 handle.on_connect_err();
-                tracing::warn!("llm stream POST {path} → {} connect failed: {e}", handle.url);
+                tracing::warn!(
+                    "llm stream POST {path} → {} connect failed: {e}",
+                    handle.label()
+                );
                 continue;
             }
         };
 
         if upstream.status().as_u16() == 503 {
+            let retry_after = retry_after_of(&upstream);
+            let bytes = upstream.bytes().await.unwrap_or_default();
+            if let Some(r) = parse_relay_refusal(503, retry_after.as_deref(), &bytes) {
+                // A fair-line refusal, not ill-health: no breaker strike.
+                tracing::info!(
+                    "llm stream POST {path} → {} refused: {}",
+                    handle.label(),
+                    r.words
+                );
+                refusal = Some(r);
+                continue;
+            }
             handle.on_connect_err();
-            tracing::warn!("llm stream POST {path} → {} 503, retrying", handle.url);
+            tracing::warn!("llm stream POST {path} → {} 503, retrying", handle.label());
             continue;
         }
 
@@ -926,14 +1150,13 @@ async fn proxy_stream(
             let code = upstream.status().as_u16();
             let text = upstream.text().await.unwrap_or_default();
             let text: String = text.chars().take(1024).collect();
-            let frame = format!("data: {}\n\n", json!({ "error": text, "status": code }));
-            return sse_response(Body::from(frame));
+            let _ = tx.send(sse_error_frame(&path, code, &text));
+            return;
         }
 
         handle.on_connect_ok();
-        // Connected successfully — stream. The guard is moved into the spawn
+        // Connected successfully — stream. The guard is moved into pump_local
         // so inflight stays incremented until the upstream is exhausted.
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
 
         // HEDGE SETUP. A cold prefill on a large context can take minutes while
         // the backend is perfectly healthy and nowhere near its roof, so neither
@@ -949,10 +1172,11 @@ async fn proxy_stream(
         // stream that poisoned the session transcript.
         //
         // Only keepalive COMMENTS have reached the client at the hedge point, so
-        // adopting either side is invisible to it.
+        // adopting either side is invisible to it. The hedge clock starts when
+        // the upstream answers, not while it holds us in a line.
         let hedge_after = st.settings.llm_hedge_after_s;
         let hedge_plan = if hedge_after > 0 && or_permitted {
-            let rewritten = rewrite_model_for_openrouter(st, body);
+            let rewritten = rewrite_model_for_openrouter(&st, &body);
             let base = st.llm_pool.openrouter_url.clone();
             let key = if !st.settings.llm_openrouter_key.is_empty() {
                 st.settings.llm_openrouter_key.clone()
@@ -961,7 +1185,7 @@ async fn proxy_stream(
             };
             // offload is only meaningful when the model is actually mapped —
             // sending a local-only id to OpenRouter would just 404.
-            if base.is_empty() || !model_is_mapped(st, body) {
+            if base.is_empty() || !model_is_mapped(&st, &body) {
                 None
             } else {
                 Some((format!("{base}{path}"), key, rewritten, st.http_stream.clone()))
@@ -970,149 +1194,203 @@ async fn proxy_stream(
             None
         };
 
-        tokio::spawn(async move {
-            let _guard = guard; // holds inflight until stream ends
-            let mut ka = interval(Duration::from_secs(KEEPALIVE_INTERVAL_S));
-            ka.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            ka.tick().await;
-            let mut upstream = Box::pin(upstream.bytes_stream());
-
-            // `hx_tx` is an Option so the parent can MOVE it into the hedge task
-            // rather than clone it. Cloning left a live sender owned by this task
-            // forever, which made `hx_rx.recv()` in the drain arm below never
-            // return None (and `hx_rx.is_closed()` permanently false): the drain
-            // hung for good, holding `_guard` and leaking an in-flight slot on
-            // every hedged turn. That is the fast leak -- one per hedge, and under
-            // saturation OpenRouter wins essentially every hedge.
-            let (hx_tx, mut hx_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
-            let mut hx_tx = Some(hx_tx);
-            let mut hedge_started = false;
-            let mut winner: Option<StreamSide> = None;
-            let hedge_at = tokio::time::sleep(Duration::from_secs(hedge_after.max(1)));
-            tokio::pin!(hedge_at);
-
-            loop {
-                tokio::select! {
-                    biased;
-                    chunk = upstream.next() => {
-                        match chunk {
-                            Some(Ok(b)) => {
-                                if winner.is_none() && chunk_has_data_frame(&b) {
-                                    winner = Some(StreamSide::Local);
-                                }
-                                if winner != Some(StreamSide::Hedge) && tx.send(b).is_err() {
-                                    break;
-                                }
-                            }
-                            // Local ended. If a hedge is still in flight and has
-                            // not lost, keep the turn alive and let it answer.
-                            _ => {
-                                if winner == Some(StreamSide::Local) || !hedge_started {
-                                    break;
-                                }
-                                if hx_rx.is_closed() && hx_rx.is_empty() {
-                                    break;
-                                }
-                                // Drain the hedge to completion.
-                                while let Some(b) = hx_rx.recv().await {
-                                    if tx.send(b).is_err() {
-                                        break;
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    Some(b) = hx_rx.recv(), if hedge_started => {
-                        if winner.is_none() && chunk_has_data_frame(&b) {
-                            winner = Some(StreamSide::Hedge);
-                            tracing::warn!(
-                                "llm stream {path_owned}: OpenRouter hedge answered first after {hedge_after}s — local prefill still running"
-                            );
-                        }
-                        if winner == Some(StreamSide::Hedge) && tx.send(b).is_err() {
-                            break;
-                        }
-                    }
-                    // `hedge_plan.is_some()` is part of the GUARD, not just the body.
-                    // Without it the timer still armed (`hedge_after.max(1)`, so 1s
-                    // even when hedging is disabled) and set `hedge_started` with no
-                    // hedge task ever spawned -- arming the drain arm below for a
-                    // hedge that could never answer.
-                    _ = &mut hedge_at, if !hedge_started && winner.is_none() && hedge_plan.is_some() => {
-                        hedge_started = true;
-                        if let (Some(hx_tx), Some((url, key, body, http))) = (hx_tx.take(), hedge_plan.clone()) {
-                            tracing::warn!(
-                                "llm stream {path_owned}: no data from local backend in {hedge_after}s — hedging to OpenRouter"
-                            );
-                            tokio::spawn(async move {
-                                let req = http.post(&url).bearer_auth(&key).json(&body);
-                                match req.send().await {
-                                    Ok(r) if r.status().as_u16() < 400 => {
-                                        let mut s = Box::pin(r.bytes_stream());
-                                        while let Some(Ok(b)) = s.next().await {
-                                            if hx_tx.send(b).is_err() {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    Ok(r) => tracing::warn!("llm hedge to OpenRouter returned HTTP {}", r.status()),
-                                    Err(e) => tracing::warn!("llm hedge to OpenRouter failed: {e}"),
-                                }
-                            });
-                        }
-                    }
-                    _ = ka.tick() => {
-                        // LIVENESS MUST BE PROBED ON EVERY TICK.
-                        //
-                        // This check used to live inside `winner.is_none()`. Once a data
-                        // frame arrived (`winner = Some(Local)`) the send was skipped, so
-                        // `tx.send(..).is_err()` -- the ONLY way this loop notices a
-                        // disconnected client on a quiet stream -- stopped being evaluated.
-                        // A local upstream that stalled after its first frame then left
-                        // this task alive forever holding the InFlightGuard, pinning
-                        // `inflight`. Six leaked slots reached `max_concurrency` and every
-                        // later request overflowed to metered OpenRouter while the GB10 sat
-                        // idle -- ~$40/day, and it never self-healed without a restart
-                        // (2026-08-24). Chatbox children reaped mid-turn are the source.
-                        if tx.is_closed() {
-                            break;
-                        }
-                        if winner.is_none() && tx.send(Bytes::from_static(KEEPALIVE_FRAME)).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-
-        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|b| (Ok::<Bytes, std::convert::Infallible>(b), rx))
-        });
-        return sse_response(Body::from_stream(stream));
+        pump_local(upstream, guard, tx, ka, hedge_plan, hedge_after, path).await;
+        return;
     }
 
-    // All backends failed at connect. Same breaker-gate gap as proxy_json: on a
-    // SUDDEN outage the handles are still flagged healthy, so resolve()'s
-    // `all_down` arm has not fired yet and we would otherwise emit a one-frame
-    // error stream while a healthy offload sits unused. Allowlist-gated, so an
-    // unknown id is still refused rather than billed.
+    // All backends failed at connect (or refused). Same breaker-gate gap as
+    // proxy_json: on a SUDDEN outage the handles are still flagged healthy, so
+    // resolve()'s `all_down` arm has not fired yet and we would otherwise emit a
+    // one-frame error stream while a healthy offload sits unused.
+    // Allowlist-gated, so an unknown id is still refused rather than billed.
     if or_permitted
         && openrouter_serves(
             &st.settings.llm_openrouter_model_map,
             &st.llm_pool.openrouter_url,
-            &model_of(body).unwrap_or_default(),
+            &model_of(&body).unwrap_or_default(),
         )
     {
         tracing::warn!(
             "llm stream {path}: all {} local backends failed at connect — spilling to OpenRouter",
             backends.len()
         );
-        let rewritten = rewrite_model_for_openrouter(st, body);
-        return proxy_stream_openrouter(st, path, &rewritten).await;
+        let rewritten = rewrite_model_for_openrouter(&st, &body);
+        let url = format!("{}{path}", st.llm_pool.openrouter_url);
+        let req = add_openrouter_auth(&st, st.http_stream.post(&url).json(&rewritten));
+        match with_keepalive(req.send(), &mut ka, &tx).await {
+            None => {}
+            Some(Ok(r)) if r.status().as_u16() < 400 => pump_plain(r, tx, ka).await,
+            Some(Ok(r)) => {
+                let code = r.status().as_u16();
+                let text: String = r
+                    .text()
+                    .await
+                    .unwrap_or_default()
+                    .chars()
+                    .take(1024)
+                    .collect();
+                let _ = tx.send(sse_error_frame(&path, code, &text));
+            }
+            Some(Err(e)) => {
+                tracing::warn!("openrouter stream {path} failed: {e}");
+                let _ = tx.send(sse_error_frame(&path, 502, "openrouter unreachable"));
+            }
+        }
+        return;
     }
-    let frame = format!("data: {}\n\n", json!({ "error": "all LLM backends unavailable" }));
-    sse_response(Body::from(frame))
+    let frame = match &refusal {
+        Some(r) => sse_refusal_frame(&path, r),
+        None => sse_error_frame(&path, 502, "all LLM backends unavailable"),
+    };
+    let _ = tx.send(frame);
+}
+
+/// OpenRouter hedge for a local stream: (url, key, rewritten body, client).
+type HedgePlan = (String, String, Value, reqwest::Client);
+
+/// Forward a connected local upstream to the client, with keepalives while it
+/// is silent and the optional OpenRouter hedge. `guard` holds the backend's
+/// in-flight slot until the stream ends.
+async fn pump_local(
+    upstream: reqwest::Response,
+    guard: crate::llm_pool::InFlightGuard,
+    tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
+    mut ka: tokio::time::Interval,
+    hedge_plan: Option<HedgePlan>,
+    hedge_after: u64,
+    path_owned: String,
+) {
+    let _guard = guard; // holds inflight until stream ends
+    let mut upstream = Box::pin(upstream.bytes_stream());
+
+    // `hx_tx` is an Option so the parent can MOVE it into the hedge task
+    // rather than clone it. Cloning left a live sender owned by this task
+    // forever, which made `hx_rx.recv()` in the drain arm below never
+    // return None (and `hx_rx.is_closed()` permanently false): the drain
+    // hung for good, holding `_guard` and leaking an in-flight slot on
+    // every hedged turn. That is the fast leak -- one per hedge, and under
+    // saturation OpenRouter wins essentially every hedge.
+    let (hx_tx, mut hx_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+    let mut hx_tx = Some(hx_tx);
+    let mut hedge_started = false;
+    let mut winner: Option<StreamSide> = None;
+    let hedge_at = tokio::time::sleep(Duration::from_secs(hedge_after.max(1)));
+    tokio::pin!(hedge_at);
+
+    loop {
+        tokio::select! {
+            biased;
+            chunk = upstream.next() => {
+                match chunk {
+                    Some(Ok(b)) => {
+                        if winner.is_none() && chunk_has_data_frame(&b) {
+                            winner = Some(StreamSide::Local);
+                        }
+                        if winner != Some(StreamSide::Hedge) && tx.send(b).is_err() {
+                            break;
+                        }
+                    }
+                    // Local ended. If a hedge is still in flight and has
+                    // not lost, keep the turn alive and let it answer.
+                    _ => {
+                        if winner == Some(StreamSide::Local) || !hedge_started {
+                            break;
+                        }
+                        if hx_rx.is_closed() && hx_rx.is_empty() {
+                            break;
+                        }
+                        // Drain the hedge to completion.
+                        while let Some(b) = hx_rx.recv().await {
+                            if tx.send(b).is_err() {
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            Some(b) = hx_rx.recv(), if hedge_started => {
+                if winner.is_none() && chunk_has_data_frame(&b) {
+                    winner = Some(StreamSide::Hedge);
+                    tracing::warn!(
+                        "llm stream {path_owned}: OpenRouter hedge answered first after {hedge_after}s — local prefill still running"
+                    );
+                }
+                if winner == Some(StreamSide::Hedge) && tx.send(b).is_err() {
+                    break;
+                }
+            }
+            // `hedge_plan.is_some()` is part of the GUARD, not just the body.
+            // Without it the timer still armed (`hedge_after.max(1)`, so 1s
+            // even when hedging is disabled) and set `hedge_started` with no
+            // hedge task ever spawned -- arming the drain arm below for a
+            // hedge that could never answer.
+            _ = &mut hedge_at, if !hedge_started && winner.is_none() && hedge_plan.is_some() => {
+                hedge_started = true;
+                if let (Some(hx_tx), Some((url, key, body, http))) = (hx_tx.take(), hedge_plan.clone()) {
+                    tracing::warn!(
+                        "llm stream {path_owned}: no data from local backend in {hedge_after}s — hedging to OpenRouter"
+                    );
+                    tokio::spawn(async move {
+                        let req = http.post(&url).bearer_auth(&key).json(&body);
+                        match req.send().await {
+                            Ok(r) if r.status().as_u16() < 400 => {
+                                let mut s = Box::pin(r.bytes_stream());
+                                while let Some(Ok(b)) = s.next().await {
+                                    if hx_tx.send(b).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(r) => tracing::warn!("llm hedge to OpenRouter returned HTTP {}", r.status()),
+                            Err(e) => tracing::warn!("llm hedge to OpenRouter failed: {e}"),
+                        }
+                    });
+                }
+            }
+            _ = ka.tick() => {
+                // LIVENESS MUST BE PROBED ON EVERY TICK.
+                //
+                // This check used to live inside `winner.is_none()`. Once a data
+                // frame arrived (`winner = Some(Local)`) the send was skipped, so
+                // `tx.send(..).is_err()` -- the ONLY way this loop notices a
+                // disconnected client on a quiet stream -- stopped being evaluated.
+                // A local upstream that stalled after its first frame then left
+                // this task alive forever holding the InFlightGuard, pinning
+                // `inflight`. Six leaked slots reached `max_concurrency` and every
+                // later request overflowed to metered OpenRouter while the GB10 sat
+                // idle -- ~$40/day, and it never self-healed without a restart
+                // (2026-08-24). Chatbox children reaped mid-turn are the source.
+                if tx.is_closed() {
+                    break;
+                }
+                if winner.is_none() && tx.send(Bytes::from_static(KEEPALIVE_FRAME)).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Forward a connected upstream (no hedge) to the client, with keepalives.
+async fn pump_plain(
+    upstream: reqwest::Response,
+    tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
+    mut ka: tokio::time::Interval,
+) {
+    let mut stream = Box::pin(upstream.bytes_stream());
+    loop {
+        tokio::select! {
+            biased;
+            chunk = stream.next() => match chunk {
+                Some(Ok(b)) => { if tx.send(b).is_err() { break; } }
+                _ => break,
+            },
+            _ = ka.tick() => {
+                if tx.send(Bytes::from_static(KEEPALIVE_FRAME)).is_err() { break; }
+            }
+        }
+    }
 }
 
 async fn proxy_stream_openrouter(st: &AppState, path: &str, body: &Value) -> Response {
@@ -1126,19 +1404,7 @@ async fn proxy_stream_openrouter(st: &AppState, path: &str, body: &Value) -> Res
                 let mut ka = interval(Duration::from_secs(KEEPALIVE_INTERVAL_S));
                 ka.set_missed_tick_behavior(MissedTickBehavior::Delay);
                 ka.tick().await;
-                let mut stream = Box::pin(upstream.bytes_stream());
-                loop {
-                    tokio::select! {
-                        biased;
-                        chunk = stream.next() => match chunk {
-                            Some(Ok(b)) => { if tx.send(b).is_err() { break; } }
-                            _ => break,
-                        },
-                        _ = ka.tick() => {
-                            if tx.send(Bytes::from_static(KEEPALIVE_FRAME)).is_err() { break; }
-                        }
-                    }
-                }
+                pump_plain(upstream, tx, ka).await;
             });
             let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|b| (Ok::<Bytes, std::convert::Infallible>(b), rx))
@@ -2093,5 +2359,72 @@ mod openrouter_policy_header_tests {
     fn delegate_without_header_uses_own_verdict() {
         let d = delegates();
         assert!(!openrouter_permitted_for(&d, &HeaderMap::new(), &who("s", "admin@lum.id", Some(false))));
+    }
+}
+
+#[cfg(test)]
+mod relay_refusal_tests {
+    use super::*;
+
+    const BUSY: &[u8] =
+        br#"{"error":"LLM busy: #3 in line, about 40 s","line":{"capacity":144,"busy":144,"waiting":7}}"#;
+
+    #[test]
+    fn recognises_the_relay_refusal() {
+        let r = parse_relay_refusal(503, Some(" 40 "), BUSY).expect("a refusal");
+        assert_eq!(r.words, "LLM busy: #3 in line, about 40 s");
+        assert_eq!(r.retry_after.as_deref(), Some("40"));
+        assert_eq!(r.line.as_ref().unwrap()["waiting"], 7);
+    }
+
+    // Ordinary overload stays ordinary (breaker-counted, as before).
+    #[test]
+    fn other_503s_are_not_refusals() {
+        assert!(parse_relay_refusal(503, None, br#"{"error":"upstream overloaded"}"#).is_none());
+        assert!(parse_relay_refusal(503, None, b"Service Unavailable").is_none());
+        assert!(parse_relay_refusal(503, None, br#"{"error":{"message":"LLM busy"}}"#).is_none());
+        assert!(parse_relay_refusal(500, Some("5"), BUSY).is_none());
+    }
+
+    #[test]
+    fn refusal_body_carries_the_relay_words_per_route_shape() {
+        let r = parse_relay_refusal(503, Some("40"), BUSY).unwrap();
+        let openai = refusal_body("/v1/chat/completions", &r);
+        assert_eq!(openai["error"], "LLM busy: #3 in line, about 40 s");
+        assert_eq!(openai["retry_after_s"], 40);
+        assert_eq!(openai["line"]["capacity"], 144);
+        let anthropic = refusal_body("/v1/messages", &r);
+        assert_eq!(anthropic["type"], "error");
+        assert_eq!(anthropic["error"]["type"], "rate_limit_error");
+        assert_eq!(
+            anthropic["error"]["message"],
+            "LLM busy: #3 in line, about 40 s"
+        );
+    }
+
+    #[test]
+    fn sse_error_frames_are_error_events() {
+        let f = sse_error_frame("/v1/chat/completions", 502, "all LLM backends unavailable");
+        let f = std::str::from_utf8(&f).unwrap();
+        assert!(f.starts_with("event: error\ndata: "), "{f}");
+        assert!(f.ends_with("\n\n"));
+        let v: Value =
+            serde_json::from_str(f.trim_start_matches("event: error\ndata: ").trim()).unwrap();
+        assert_eq!(
+            v,
+            json!({ "error": "all LLM backends unavailable", "status": 502 })
+        );
+
+        let f = sse_error_frame("/v1/messages", 500, "boom");
+        let v: Value = serde_json::from_str(
+            std::str::from_utf8(&f)
+                .unwrap()
+                .trim_start_matches("event: error\ndata: ")
+                .trim(),
+        )
+        .unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "api_error");
+        assert_eq!(v["error"]["message"], "boom");
     }
 }

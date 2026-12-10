@@ -1,9 +1,14 @@
 //! Health-aware, least-loaded backend pool for the LLM proxy.
 //!
-//! Each model maps to a list of backend URLs. Per-URL state:
+//! Each model maps to a list of backend URLs. Per-(URL, model) state:
 //! - `inflight`: current in-flight request count (`AtomicI32`)
 //! - `healthy`: circuit-breaker latch (`AtomicBool`)
 //! - `failures`: consecutive connect failures (`AtomicU32`)
+//!
+//! Keyed by (URL, model), not URL alone: several models can sit behind ONE URL
+//! (the SoC relay serves four), and each roster entry's `#max_concurrency=` /
+//! `#tier=` and circuit must stay that model's own. Network-level work (health
+//! probe, `/metrics` scrape) is still done once per URL.
 //!
 //! `backends_for(model)` returns backends sorted least-loaded-first, healthy
 //! before unhealthy, for the caller to iterate as a retry list.
@@ -36,6 +41,10 @@ pub const THROUGHPUT_WINDOW_S: u64 = 300;
 
 pub struct BackendHandle {
     pub url: String,
+    /// The roster model this handle serves (`None` for the bare
+    /// `LUMID_LLM_BACKEND_URL` primary). Part of the handle's identity: see
+    /// `BackendPool::intern_backends`.
+    pub model: Option<String>,
     inflight: AtomicI32,
     healthy: AtomicBool,
     failures: AtomicU32,
@@ -110,6 +119,7 @@ impl BackendHandle {
     fn new(url: String, max_concurrency: u32, queue_roof: u32, tier: u32) -> Self {
         Self {
             url,
+            model: None,
             inflight: AtomicI32::new(0),
             healthy: AtomicBool::new(true),
             failures: AtomicU32::new(0),
@@ -124,6 +134,15 @@ impl BackendHandle {
             short_tier: None,
             short_roof: 0,
             throughput_samples: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// `url` plus the model, for log lines: with several models behind one URL
+    /// the URL alone no longer says whose circuit opened.
+    pub fn label(&self) -> String {
+        match &self.model {
+            Some(m) => format!("{} [{m}]", self.url),
+            None => self.url.clone(),
         }
     }
 
@@ -257,7 +276,7 @@ impl BackendHandle {
     pub fn on_connect_ok(&self) {
         self.failures.store(0, Relaxed);
         if !self.healthy.swap(true, Relaxed) {
-            tracing::info!("llm backend {} recovered (circuit closed)", self.url);
+            tracing::info!("llm backend {} recovered (circuit closed)", self.label());
         }
     }
 
@@ -268,7 +287,7 @@ impl BackendHandle {
         if n >= CIRCUIT_OPEN_AFTER && self.healthy.swap(false, Relaxed) {
             tracing::warn!(
                 "llm backend {} circuit open ({} consecutive failures)",
-                self.url,
+                self.label(),
                 n
             );
         }
@@ -407,6 +426,15 @@ impl BackendPool {
     /// naming a genuinely new host (not in any roster) still gets its own
     /// handle exactly as before. No existing behavior for the common case
     /// (primary is a URL absent from every roster) changes.
+    ///
+    /// SECOND BUG FIXED HERE (2026-12-11): roster entries were interned by URL
+    /// alone, so four models behind the SoC relay (`claude-proxy-soc:8081`:
+    /// qwen3.8-27b, deepseek-v4.1-flash, qwen3.8-flash-next, qwen4-35b) shared
+    /// ONE handle — the first-listed model's `#max_concurrency=8` roofed all
+    /// four (deepseek's `=24` was silently ignored), and three 503s on any one
+    /// model opened the circuit for all of them. Roster handles are now keyed
+    /// by (URL, model). The primary (no model of its own) still joins whichever
+    /// roster handle already serves its URL, as above.
     fn intern_backends(
         primary_url: &str,
         backends: &[(String, Vec<String>)],
@@ -415,15 +443,23 @@ impl BackendPool {
         openrouter_url: String,
     ) -> Self {
         let mut all: Vec<Arc<BackendHandle>> = Vec::new();
-        let mut seen: HashMap<String, Arc<BackendHandle>> = HashMap::new();
+        let mut seen: HashMap<(String, Option<String>), Arc<BackendHandle>> = HashMap::new();
 
-        let mut intern = |url: &str| -> Arc<BackendHandle> {
+        let mut intern = |url: &str, model: Option<&str>| -> Arc<BackendHandle> {
             let (base, tier, max_concurrency_override) = parse_suffix(url);
             let max_concurrency = max_concurrency_override.unwrap_or(default_max_concurrency);
             let key = base.trim_end_matches('/').to_string();
-            seen.entry(key.clone())
+            if model.is_none() {
+                // The primary: reuse the roster handle for this URL if there is
+                // one, so the roster's suffixes win (first bug above).
+                if let Some(h) = all.iter().find(|h| h.url == key) {
+                    return h.clone();
+                }
+            }
+            seen.entry((key.clone(), model.map(str::to_string)))
                 .or_insert_with(|| {
                     let mut b = BackendHandle::new(key, max_concurrency, queue_roof, tier);
+                    b.model = model.map(str::to_string);
                     (b.short_tier, b.short_roof) = parse_short_suffix(url);
                     let h = Arc::new(b);
                     all.push(h.clone());
@@ -436,14 +472,14 @@ impl BackendPool {
         // win over a bare LUMID_LLM_BACKEND_URL entry for the same host.
         let mut by_model: HashMap<String, Vec<Arc<BackendHandle>>> = HashMap::new();
         for (model, urls) in backends {
-            let handles: Vec<_> = urls.iter().map(|u| intern(u)).collect();
+            let handles: Vec<_> = urls.iter().map(|u| intern(u, Some(model))).collect();
             if !handles.is_empty() {
                 by_model.insert(model.clone(), handles);
             }
         }
 
         let primary = if !primary_url.is_empty() {
-            Some(intern(primary_url))
+            Some(intern(primary_url, None))
         } else {
             None
         };
@@ -534,34 +570,58 @@ impl BackendPool {
             let mut tick =
                 tokio::time::interval(std::time::Duration::from_secs(PROBE_INTERVAL_S));
             tick.tick().await; // discard the immediate first tick
+            let groups = self.url_groups();
             loop {
                 tick.tick().await;
-                for h in &self.all {
-                    if !h.is_healthy() {
-                        probe_one(&http, h).await;
+                for group in &groups {
+                    let down: Vec<_> = group.iter().filter(|h| !h.is_healthy()).collect();
+                    if down.is_empty() {
+                        continue;
+                    }
+                    // One GET per URL, applied to every open circuit behind it.
+                    let ok = probe_url(&http, &group[0].url).await;
+                    for h in down {
+                        if ok {
+                            h.on_connect_ok();
+                        } else {
+                            h.on_connect_err();
+                        }
                     }
                 }
             }
         });
     }
+
+    /// `all`, grouped by URL (first-seen order). Several (URL, model) handles
+    /// share one URL; network-level work (probe, scrape) is done once per group.
+    fn url_groups(&self) -> Vec<Vec<Arc<BackendHandle>>> {
+        let mut groups: Vec<Vec<Arc<BackendHandle>>> = Vec::new();
+        for h in &self.all {
+            match groups.iter_mut().find(|g| g[0].url == h.url) {
+                Some(g) => g.push(h.clone()),
+                None => groups.push(vec![h.clone()]),
+            }
+        }
+        groups
+    }
 }
 
-async fn probe_one(http: &reqwest::Client, h: &BackendHandle) {
-    let url = format!("{}/health", h.url);
+async fn probe_url(http: &reqwest::Client, base: &str) -> bool {
+    let url = format!("{base}/health");
     match http
         .get(&url)
         .timeout(std::time::Duration::from_secs(5))
         .send()
         .await
     {
-        Ok(r) if r.status().as_u16() < 500 => h.on_connect_ok(),
+        Ok(r) if r.status().as_u16() < 500 => true,
         Ok(r) => {
-            tracing::warn!("llm probe {}: HTTP {}", h.url, r.status());
-            h.on_connect_err();
+            tracing::warn!("llm probe {base}: HTTP {}", r.status());
+            false
         }
         Err(e) => {
-            tracing::warn!("llm probe {}: {e}", h.url);
-            h.on_connect_err();
+            tracing::warn!("llm probe {base}: {e}");
+            false
         }
     }
 }
@@ -587,6 +647,9 @@ impl BackendPool {
                 tokio::time::interval(std::time::Duration::from_secs(QUEUE_SCRAPE_INTERVAL_S));
             loop {
                 tick.tick().await;
+                // One GET per URL per tick: several (URL, model) handles share a
+                // URL, and every healthy one reads the same body.
+                let mut bodies: HashMap<&str, Option<String>> = HashMap::new();
                 for h in &self.all {
                     if !h.is_healthy() {
                         // We are not scraping this backend, so its last depth is STALE and
@@ -602,12 +665,19 @@ impl BackendPool {
                         continue;
                     }
                     let prev = h.queue_depth();
-                    // One GET per backend per tick, shared by BOTH signals below
+                    // One GET per URL per tick, shared by BOTH signals below
                     // (queue depth AND throughput) — the throughput scraper was
                     // added later and deliberately reuses this fetch rather than
                     // issuing its own, per the same "cost nothing" rule the queue
                     // scraper was built under.
-                    let body = fetch_metrics_body(&http, &h.url).await;
+                    let body = match bodies.get(h.url.as_str()) {
+                        Some(b) => b.clone(),
+                        None => {
+                            let b = fetch_metrics_body(&http, &h.url).await;
+                            bodies.insert(h.url.as_str(), b.clone());
+                            b
+                        }
+                    };
                     match body.as_deref().and_then(parse_num_requests_waiting) {
                         Some(n) => {
                             h.set_queue_depth(n);
@@ -628,12 +698,12 @@ impl BackendPool {
                                 if now {
                                     tracing::warn!(
                                         "llm backend {} engine queue depth {} — treating as saturated, new requests spill to OpenRouter",
-                                        h.url, n
+                                        h.label(), n
                                     );
                                 } else {
                                     tracing::info!(
                                         "llm backend {} engine queue drained — resuming local routing",
-                                        h.url
+                                        h.label()
                                     );
                                 }
                             }
@@ -1576,5 +1646,101 @@ mod short_prompt_tests {
             .map(|h| h.url.clone())
             .collect();
         assert_eq!(s, l);
+    }
+}
+
+#[cfg(test)]
+mod per_model_tests {
+    use super::*;
+
+    /// The live SoC shape: several models behind ONE relay URL, each with its
+    /// own `#max_concurrency=`.
+    fn soc_pool() -> BackendPool {
+        BackendPool::intern_backends(
+            "",
+            &[
+                (
+                    "qwen3.8-27b".to_string(),
+                    vec!["http://claude-proxy-soc:8081#max_concurrency=8".to_string()],
+                ),
+                (
+                    "deepseek-v4.1-flash".to_string(),
+                    vec!["http://claude-proxy-soc:8081#max_concurrency=24".to_string()],
+                ),
+            ],
+            16,
+            0,
+            String::new(),
+        )
+    }
+
+    fn only(p: &BackendPool, m: &str) -> Arc<BackendHandle> {
+        let v = p.backends_for(Some(m));
+        assert_eq!(v.len(), 1);
+        v[0].clone()
+    }
+
+    // The bug: one shared handle, so deepseek ran under qwen's roof of 8.
+    #[test]
+    fn same_url_different_models_get_their_own_roof_and_count() {
+        let p = soc_pool();
+        let q = only(&p, "qwen3.8-27b");
+        let d = only(&p, "deepseek-v4.1-flash");
+        assert!(!Arc::ptr_eq(&q, &d), "one handle per (url, model)");
+        assert_eq!(q.url, d.url, "both still dial the same relay");
+        assert_eq!(q.model.as_deref(), Some("qwen3.8-27b"));
+        assert_eq!((q.max_concurrency, d.max_concurrency), (8, 24));
+
+        let guards: Vec<_> = (0..8).map(|_| q.acquire()).collect();
+        assert_eq!(q.inflight(), 8);
+        assert!(q.at_roof(), "qwen at its own roof of 8");
+        assert_eq!(
+            d.inflight(),
+            0,
+            "qwen's in-flight must not count against deepseek"
+        );
+        assert!(!d.at_roof());
+        drop(guards);
+        let _g: Vec<_> = (0..23).map(|_| d.acquire()).collect();
+        assert!(!d.at_roof(), "23 of deepseek's 24 is under its roof");
+    }
+
+    // ...and one model's 503 streak must not open the circuit for the others.
+    #[test]
+    fn circuit_is_per_model() {
+        let p = soc_pool();
+        let q = only(&p, "qwen3.8-27b");
+        let d = only(&p, "deepseek-v4.1-flash");
+        for _ in 0..CIRCUIT_OPEN_AFTER {
+            q.on_connect_err();
+        }
+        assert!(!q.is_healthy());
+        assert!(d.is_healthy(), "deepseek's circuit must stay closed");
+    }
+
+    // Network-level work stays once per URL.
+    #[test]
+    fn url_groups_collapse_models_behind_one_url() {
+        let p = soc_pool();
+        assert_eq!(p.all.len(), 2);
+        let groups = p.url_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 2);
+    }
+
+    // The same model listing a URL twice still dedupes to one handle.
+    #[test]
+    fn same_model_same_url_dedupes() {
+        let p = BackendPool::intern_backends(
+            "",
+            &[(
+                "m".to_string(),
+                vec!["http://a".to_string(), "http://a/".to_string()],
+            )],
+            4,
+            0,
+            String::new(),
+        );
+        assert_eq!(p.all.len(), 1);
     }
 }
