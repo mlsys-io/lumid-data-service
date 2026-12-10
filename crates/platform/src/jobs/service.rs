@@ -505,11 +505,6 @@ fn resolved_view(rs: &[Resolved]) -> Value {
     )
 }
 
-fn max_concurrent() -> i64 {
-    crate::config::env_var("JOBS_MAX_CONCURRENT")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8)
-}
 fn max_planned_bytes() -> i64 {
     crate::config::env_var("JOBS_MAX_PLANNED_BYTES")
         .and_then(|v| v.parse().ok())
@@ -608,22 +603,22 @@ pub async fn submit(
         ),
     };
     if status == "planned" {
-        let active: i64 = tx
+        // A job over your running quota waits its turn (line.rs); only the
+        // per-person waiting limit refuses a submit.
+        let limit = super::line::supply_now().per_user_line;
+        let waiting: i64 = tx
             .query_one(
                 "SELECT count(*) FROM jobs.jobs
-                  WHERE owner_sub = $1 AND status IN ('planned','submitted','running')",
+                  WHERE owner_sub = $1 AND status = 'planned' AND admitted_at IS NULL",
                 &[&caller.sub],
             )
             .await?
             .get(0);
-        if active >= max_concurrent() {
+        if limit > 0 && waiting >= limit {
             return Err(JobsError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "quota_exceeded",
-                format!(
-                    "{active} active jobs (limit {}); wait or cancel one",
-                    max_concurrent()
-                ),
+                format!("{waiting} of your jobs are waiting (limit {limit}); wait for them or cancel one"),
             ));
         }
         if est > max_planned_bytes() {
@@ -704,11 +699,17 @@ pub async fn submit(
             .as_deref()
             .is_some_and(|s| super::dispatch::dispatches(st, &rt, s))
     {
-        // Hand it to its runtime in the background; the reconciler keeps the
-        // status current from there. Without a dispatcher for this runtime and
-        // site the job stays `planned` for an external adapter to claim.
-        let st2 = st.clone();
-        tokio::spawn(async move { super::dispatch::dispatch(&st2, job_id).await });
+        // Its turn comes in the line (line.rs), which hands it to its runtime;
+        // the reconciler keeps the status current from there. A sandbox job
+        // goes at once: sandbox-control puts it in the GPU sandbox line. Without
+        // a dispatcher for this runtime and site the job stays `planned` for an
+        // external adapter to claim.
+        if rt == "sandbox" {
+            let st2 = st.clone();
+            tokio::spawn(async move { super::dispatch::dispatch(&st2, job_id).await });
+        } else {
+            super::line::kick(st);
+        }
     }
     let body = get_job_unchecked(st, job_id).await?;
     Ok((http, body))
@@ -752,7 +753,7 @@ async fn job_by_key_tx(
 
 const JOB_COLS: &str =
     "job_id, home_hub, owner_sub, app, runtime, runtime_ref, site, parent_job_id,
-    status, spec, plan, est_bytes, error, created_at, started_at, ended_at, updated_at";
+    status, spec, plan, est_bytes, error, created_at, started_at, ended_at, updated_at, admitted_at";
 
 fn job_json(r: &tokio_postgres::Row) -> Value {
     json!({
@@ -773,6 +774,7 @@ fn job_json(r: &tokio_postgres::Row) -> Value {
         "started_at": r.get::<_, Option<DateTime<Utc>>>("started_at"),
         "ended_at": r.get::<_, Option<DateTime<Utc>>>("ended_at"),
         "updated_at": r.get::<_, DateTime<Utc>>("updated_at"),
+        "admitted_at": r.get::<_, Option<DateTime<Utc>>>("admitted_at"),
     })
 }
 
@@ -809,6 +811,9 @@ async fn get_job_unchecked(st: &AppState, job_id: Uuid) -> JResult<Value> {
             })
             .collect(),
     );
+    if let Some(line) = super::line::describe(st, &j).await {
+        j["line"] = line;
+    }
     Ok(j)
 }
 
@@ -905,6 +910,7 @@ pub(crate) async fn transition(
     .await?;
     if TERMINAL.contains(&status) {
         token::revoke_job(&st.pool, job_id).await?;
+        super::line::kick(st); // a slot is free: whoever's turn it is starts
     }
     Ok(())
 }

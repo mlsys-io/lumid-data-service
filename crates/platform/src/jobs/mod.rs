@@ -26,6 +26,7 @@ pub mod api;
 pub mod dispatch;
 pub mod enforce;
 pub mod inputs;
+pub mod line;
 pub mod mcp_tools;
 pub mod planner;
 pub mod refs;

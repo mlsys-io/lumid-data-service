@@ -183,6 +183,23 @@ minting a new run, so the FK requires it; a missing run returns `400`. Provenanc
 verbatim (`ON CONFLICT DO NOTHING`). Response: `{batch_id, inserted, updated, failed, duplicate}`.
 A fully-invalid batch returns `422` (nothing recorded); a partial one ACKs with `failed > 0`.
 
+## The jobs line (quota, then first come, first served)
+A job this hub dispatches itself (Lumilake, FlowMesh) waits as `planned` until its turn; a dispatcher
+pass on each submit, each job end and every reconciler tick admits whoever's turn it is
+(`jobs.jobs.admitted_at`, set by compare-and-set) and hands it to its runtime. The rule is every
+lum.id line's: a person at their running quota waits and the next person goes ahead; otherwise jobs
+start in arrival order up to the line's capacity. A waiting job's `GET` carries
+`line: {position, held, words}` (`held` = `paused` · `your_quota` · `full` · `behind`).
+
+Each pass reports the line to lum.id (`POST /api/v1/internal/warehouse-line`, `X-Bridge-Secret`),
+whose answer sets the capacity, per-person running and waiting limits and pause (the operator edits
+them on lum.id's Services page, line `warehouse-jobs.<HUB_ID>`) and carries jobs cancelled there.
+**It fails open:** lum.id unreachable or no line for this hub → `LUMID_JOBS_MAX_CONCURRENT` running per
+person (default 8), `LUMID_JOBS_MAX_WAITING` waiting per person (default 16, then `429
+quota_exceeded`), no total cap. A person's `jobs.quotas.max_concurrent` overrides the per-person
+running limit. Sandbox jobs skip this line: sandbox-control puts a GPU sandbox in the GPU sandbox
+line, and a job is admitted once.
+
 ## Hub-to-hub sync (jobs registry)
 Federated data hubs (`home` = the entrance, `nus`, …) share the **jobs registry**, each hub's
 **catalog mirror**, and **small tenant blobs**. Data never moves; user tables never move on this

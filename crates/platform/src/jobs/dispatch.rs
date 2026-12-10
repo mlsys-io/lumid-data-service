@@ -615,6 +615,12 @@ pub fn spawn_reconciler(st: AppState) {
                 Ok(_) => {}
                 Err(e) => tracing::warn!("jobs: reconcile failed: {e:#}"),
             }
+            // The line: report it to lum.id and start whoever's turn it is.
+            match super::line::pass(&st).await {
+                Ok(n) if n > 0 => tracing::info!("jobs: line admitted {n} job(s)"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("jobs: line pass failed: {e:#}"),
+            }
         }
     });
 }
