@@ -5,6 +5,9 @@
 //! operator credential) and applies that user's own permissions. Only
 //! Lumilake is wired so far; FlowMesh and sandbox follow the same shape.
 //!
+//! A fleet-bound job (Lumilake, FlowMesh) that declares no data goes through
+//! lum.id's Fleet API instead, so it waits once, in the Fleet line (`fleet.rs`).
+//!
 //! The submit body is the job's `payload` (the runtime's native request) plus a
 //! `lumid_job` binding, with which Lumilake fetches the job-scoped data token
 //! itself (`POST /jobs/v1/jobs/{id}/token` with its runtime key) — the token
@@ -100,7 +103,17 @@ pub fn owner_scopes(runtime: &str) -> Vec<&'static str> {
 /// A short-lived lum.id token for `sub`, so the runtime sees the real user.
 /// Its audience is the runtime, and its scopes are `owner_scopes(runtime)`.
 async fn mint_for_owner(st: &AppState, sub: &str, runtime: &str) -> Result<String, String> {
-    let audience = runtime;
+    mint_token(st, sub, runtime, &owner_scopes(runtime)).await
+}
+
+/// A 15-minute lum.id token for `sub` with this audience and these scopes,
+/// minted with the bridge secret.
+pub(crate) async fn mint_token(
+    st: &AppState,
+    sub: &str,
+    audience: &str,
+    scopes: &[&str],
+) -> Result<String, String> {
     if sub.starts_with("local:") {
         return Err("jobs owned by a service key cannot be dispatched as a user".into());
     }
@@ -115,7 +128,7 @@ async fn mint_for_owner(st: &AppState, sub: &str, runtime: &str) -> Result<Strin
             st.settings.bridge_url.trim_end_matches('/')
         ))
         .header("X-Bridge-Secret", secret)
-        .json(&json!({"sub": sub, "audience": audience, "scopes": owner_scopes(runtime), "ttl_seconds": 900}))
+        .json(&json!({"sub": sub, "audience": audience, "scopes": scopes, "ttl_seconds": 900}))
         .timeout(Duration::from_secs(15))
         .send()
         .await
@@ -245,7 +258,7 @@ pub fn dispatches(st: &AppState, runtime: &str, site: &str) -> bool {
 
 /// The binding FlowMesh and the sandbox accept: the job, its planned data
 /// URL, its site, and each source's planned route. Never a token.
-fn full_binding(job_id: Uuid, job: &Value, site: &str) -> Result<Value, String> {
+pub(crate) fn full_binding(job_id: Uuid, job: &Value, site: &str) -> Result<Value, String> {
     let sources: Vec<Value> = job["sources"]
         .as_array()
         .map(|a| {
@@ -266,6 +279,26 @@ fn full_binding(job_id: Uuid, job: &Value, site: &str) -> Result<Value, String> 
     Ok(
         json!({"job_id": job_id.to_string(), "data_url": data_url, "site": site, "sources": sources}),
     )
+}
+
+/// For a bound job sent through lum.id's Fleet API (`fleet.rs`): the runtime
+/// at its site must understand `lumid_job`, checked as the owner, exactly as
+/// before a direct submit.
+pub(crate) async fn check_runtime_binds(
+    st: &AppState,
+    runtime: &str,
+    site: &str,
+    owner: &str,
+) -> Result<(), String> {
+    let base = base_url(st, runtime, site)?;
+    let token = mint_for_owner(st, owner, runtime).await?;
+    if !runtime_supports_jobs(st, &base, &token).await? {
+        return Err(format!(
+            "the {runtime} at {base} does not support job-scoped data (no LumidJobBinding in \
+             its API); refusing to dispatch rather than let it read with its server-wide token"
+        ));
+    }
+    Ok(())
 }
 
 /// Submit to a runtime that reports its own status back to the hub (FlowMesh,
@@ -372,6 +405,11 @@ async fn dispatch_inner(st: &AppState, job_id: Uuid) -> Result<(), String> {
     let runtime = job["runtime"].as_str().unwrap_or("");
     let site = job["site"].as_str().ok_or("job has no planned site")?;
     let owner = job["owner"].as_str().unwrap_or("");
+    // Fleet-bound jobs go through lum.id's Fleet API when it can carry them
+    // (fleet.rs), so a GPU job waits once, in the Fleet line of its site.
+    if let Some(body) = super::fleet::route(st, job_id, &job) {
+        return super::fleet::submit(st, job_id, &job, &body).await;
+    }
     match runtime {
         "lumilake" => {
             let base = base_url(st, "lumilake", site)?;
@@ -487,13 +525,20 @@ pub fn map_lumilake_status(s: &str) -> Option<&'static str> {
     }
 }
 
-/// Poll every active Lumilake job this hub owns and apply status changes.
+/// Poll every active job this hub owns and apply status changes: Lumilake
+/// jobs it submitted directly, then jobs sent through lum.id's Fleet API.
 pub async fn reconcile_once(st: &AppState) -> anyhow::Result<usize> {
+    let direct = reconcile_lumilake(st).await?;
+    Ok(direct + super::fleet::reconcile_once(st).await?)
+}
+
+async fn reconcile_lumilake(st: &AppState) -> anyhow::Result<usize> {
     let rows = {
         let c = st.pool.get().await?;
         c.query(
             "SELECT job_id, owner_sub, site, runtime_ref, status FROM jobs.jobs
               WHERE home_hub = $1 AND runtime = 'lumilake' AND runtime_ref IS NOT NULL
+                AND fleet->>'id' IS NULL
                 AND status IN ('submitted','running')
               ORDER BY updated_at LIMIT 200",
             &[&st.settings.hub_id],
@@ -570,6 +615,9 @@ pub async fn reconcile_once(st: &AppState) -> anyhow::Result<usize> {
 /// The sandbox needs no call: sandbox-control follows the hub and deletes the
 /// sandbox once its job has ended.
 pub async fn cancel_at_runtime(st: &AppState, job: &Value) {
+    if job["fleet"]["id"].is_string() {
+        return super::fleet::cancel(st, job).await;
+    }
     let runtime = job["runtime"].as_str().unwrap_or("");
     let (Some(site), Some(rref), Some(owner)) = (
         job["site"].as_str(),

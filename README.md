@@ -200,6 +200,34 @@ quota_exceeded`), no total cap. A person's `jobs.quotas.max_concurrent` override
 running limit. Sandbox jobs skip this line: sandbox-control puts a GPU sandbox in the GPU sandbox
 line, and a job is admitted once.
 
+### Fleet-bound jobs go through lum.id's Fleet API
+A Lumilake or FlowMesh job that **declares no data** (e.g. a model only) and whose payload is one
+YAML workflow is sent to `POST {LUMID_BRIDGE_URL}/api/v1/me/fleet/jobs` as its owner (a 15-minute
+token minted with audience `lumid-identity`), with `lumid_job: <job id>`, instead of straight to the
+runtime. lum.id puts a GPU job in its site's Fleet GPU line, so it is admitted once, there:
+
+| `status` | `fleet` | In this hub's line? |
+|---|---|---|
+| `submitted` | `{id, waiting: true, lined: true, words, line}` | no — waiting in the Fleet line |
+| `submitted` / `running` | `{id, waiting: false, lined: true}` | no — admitted from the Fleet line |
+| `submitted` / `running` | `{id, lined: false}` | yes — it ran at once (no Fleet line) |
+| `planned` | `{words, retry_at, refused, retries}` | waiting, not admitted before `retry_at` (`line.held` = `fleet_backoff`) |
+
+`runtime_ref` is the fleet id (`<site>:<fm|ll>:<…>`), which keeps working after a waiting job is
+admitted; the reconciler polls `GET /api/v1/me/fleet/jobs/<id>?view=status` and a cancel goes to
+`…/cancel`. A **429** from lum.id (a per-person daily or waiting cap) puts the job back to `planned`
+with lum.id's words and a back-off (its `Retry-After`, else 60 s doubling to 30 min); never failed.
+Unreachable or 502/503/504: the same, failed after 5 tries in a row. Any other refusal fails it.
+
+A job that **declares data** carries its binding: the same `lumid_job` object the direct path sends
+the runtime goes as `lumid_binding`, with the hub's bridge secret on the call. lum.id takes a binding
+only with that secret and submits it upstream as `lumid_job`, on a credential carrying
+`lumid-job:bind` (lum.id v0.5.605+), at once or when the job's turn comes in the Fleet line. As on
+the direct path, the hub first checks the runtime understands the binding (`LumidJobBinding` in its
+OpenAPI) and fails the job in words if it does not.
+
+`LUMID_DATA_FLEET_VIA_IDENTITY` (default `true`); `false` sends every job straight to its runtime.
+
 ## Hub-to-hub sync (jobs registry)
 Federated data hubs (`home` = the entrance, `nus`, …) share the **jobs registry**, each hub's
 **catalog mirror**, and **small tenant blobs**. Data never moves; user tables never move on this
