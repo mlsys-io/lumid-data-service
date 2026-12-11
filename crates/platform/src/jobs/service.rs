@@ -753,7 +753,8 @@ async fn job_by_key_tx(
 
 const JOB_COLS: &str =
     "job_id, home_hub, owner_sub, app, runtime, runtime_ref, site, parent_job_id,
-    status, spec, plan, est_bytes, error, created_at, started_at, ended_at, updated_at, admitted_at";
+    status, spec, plan, est_bytes, error, created_at, started_at, ended_at, updated_at, admitted_at,
+    fleet";
 
 fn job_json(r: &tokio_postgres::Row) -> Value {
     json!({
@@ -775,6 +776,7 @@ fn job_json(r: &tokio_postgres::Row) -> Value {
         "ended_at": r.get::<_, Option<DateTime<Utc>>>("ended_at"),
         "updated_at": r.get::<_, DateTime<Utc>>("updated_at"),
         "admitted_at": r.get::<_, Option<DateTime<Utc>>>("admitted_at"),
+        "fleet": r.get::<_, Option<Value>>("fleet"),
     })
 }
 

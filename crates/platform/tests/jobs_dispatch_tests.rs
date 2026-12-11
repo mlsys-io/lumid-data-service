@@ -69,6 +69,15 @@ async fn stub_lumid() -> String {
             .map(|a| a.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         let aud = b["audience"].as_str().unwrap_or("");
+        let sub = b["sub"].as_str().unwrap_or("");
+        // lum.id's own API (the Fleet API) takes an identity audience; no
+        // runtime scope is needed there.
+        if aud == "lumid-identity" {
+            return (
+                StatusCode::OK,
+                Json(json!({"data": {"token": format!("idtok.{sub}"), "expires_at": "x"}})),
+            );
+        }
         if !scopes.contains(&"lumid-job:bind")
             || !matches!(aud, "lumilake" | "flowmesh" | "sandbox")
         {
@@ -78,7 +87,6 @@ async fn stub_lumid() -> String {
             );
         }
         // A JWT-shaped token so the platform's client would introspect it.
-        let sub = b["sub"].as_str().unwrap_or("");
         (
             StatusCode::OK,
             Json(json!({"data": {"token": format!("minted.{sub}"), "expires_at": "x"}})),
@@ -96,13 +104,75 @@ async fn stub_lumid() -> String {
             None => (StatusCode::NOT_FOUND, Json(json!({}))),
         }
     }
+    // lum.id's Fleet API (fleet.rs): answers come from FLEET_POSTS / FLEET_GETS.
+    async fn fleet_run(
+        headers: HeaderMap,
+        Json(b): Json<Value>,
+    ) -> (StatusCode, HeaderMap, Json<Value>) {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let hub = headers.get("x-bridge-secret").and_then(|v| v.to_str().ok()) == Some(BRIDGE);
+        // lum.id takes a binding only from a hub (the bridge secret).
+        if !b["lumid_binding"].is_null() && !hub {
+            return (StatusCode::FORBIDDEN, HeaderMap::new(), Json(json!({"ret_code": 1403})));
+        }
+        FLEET_SEEN.lock().unwrap().push((auth, b));
+        FLEET_FROM_HUB.lock().unwrap().push(hub);
+        let (code, body, retry_after) = next_answer(&FLEET_POSTS);
+        let mut h = HeaderMap::new();
+        if let Some(ra) = retry_after {
+            h.insert("retry-after", ra.parse().unwrap());
+        }
+        (StatusCode::from_u16(code).unwrap(), h, Json(body))
+    }
+    async fn fleet_get(headers: HeaderMap, Path(id): Path<String>) -> (StatusCode, Json<Value>) {
+        if headers.get("authorization").and_then(|v| v.to_str().ok())
+            != Some("Bearer idtok.bob-sub")
+        {
+            return (StatusCode::UNAUTHORIZED, Json(json!({})));
+        }
+        let (code, mut body, _) = next_answer(&FLEET_GETS);
+        if body["data"]["id"].is_null() && body["data"].is_object() {
+            body["data"]["id"] = json!(id);
+        }
+        (StatusCode::from_u16(code).unwrap(), Json(body))
+    }
+    async fn fleet_cancel(Path(id): Path<String>) -> Json<Value> {
+        FLEET_CANCELS.lock().unwrap().push(id);
+        Json(json!({"ret_code": 0}))
+    }
     serve(
         Router::new()
             .route("/api/v1/identity/introspect", post(introspect))
             .route("/api/v1/internal/mint-user-token", post(mint))
-            .route("/api/v1/internal/warehouse-line", post(warehouse_line)),
+            .route("/api/v1/internal/warehouse-line", post(warehouse_line))
+            .route("/api/v1/me/fleet/jobs", post(fleet_run))
+            .route("/api/v1/me/fleet/jobs/:id", get(fleet_get))
+            .route("/api/v1/me/fleet/jobs/:id/cancel", post(fleet_cancel)),
     )
     .await
+}
+
+type Answer = (u16, Value, Option<&'static str>);
+/// What the stub Fleet API answers, in order; the last one repeats.
+static FLEET_POSTS: Mutex<Vec<Answer>> = Mutex::new(Vec::new());
+static FLEET_GETS: Mutex<Vec<Answer>> = Mutex::new(Vec::new());
+/// (Authorization, body) of each Fleet submit; the ids cancelled there.
+static FLEET_SEEN: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
+static FLEET_CANCELS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Whether each Fleet submit carried the bridge secret.
+static FLEET_FROM_HUB: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+fn next_answer(q: &Mutex<Vec<Answer>>) -> Answer {
+    let mut q = q.lock().unwrap();
+    match q.len() {
+        0 => (503, json!({"message": "no answer set"}), None),
+        1 => q[0].clone(),
+        _ => q.remove(0),
+    }
 }
 
 /// What the stub lum.id answers the hub's line report with (None = 404).
@@ -277,7 +347,13 @@ async fn stub_runtime(
     .await
 }
 
+/// The hub with jobs sent straight to their runtimes (the direct path).
 async fn boot() -> Option<(AppState, String, Shared)> {
+    boot_with(false).await
+}
+
+/// The hub; `via_fleet` sends Lumilake/FlowMesh jobs through lum.id's Fleet API.
+async fn boot_with(via_fleet: bool) -> Option<(AppState, String, Shared)> {
     if std::env::var("LUMID_JOBS_E2E").ok().as_deref() != Some("1") {
         eprintln!("skipping: set LUMID_JOBS_E2E=1 + DATABASE_URL to run live");
         return None;
@@ -303,6 +379,7 @@ async fn boot() -> Option<(AppState, String, Shared)> {
     .await;
     let url = reqwest::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
     let mut s = Settings::from_env();
+    s.fleet_via_identity = via_fleet;
     s.db_host = url.host_str().unwrap().into();
     s.db_port = url.port().unwrap_or(5432);
     s.db_user = url.username().into();
@@ -849,4 +926,310 @@ async fn the_line_starts_jobs_in_turn_with_lumids_supply() {
     lumid_platform::jobs::line::pass(&st).await.unwrap();
     assert!(!lumid_platform::jobs::line::supply_now().from_lumid);
     *LINE_ANSWER.lock().unwrap() = None;
+}
+
+/// A GPU job with no declared data (a model only) as lum.id's Fleet API
+/// would see it.
+async fn submit_model_job(hub: &str, name: &str) -> String {
+    let spec = json!({
+        "app": "e2e", "runtime": "lumilake", "name": name,
+        "sources": [{"ref": "hf://Qwen/Qwen3-8B"}],
+        "payload": {"data": [{"name": name, "workflow": "ops:\n- id: gen\n", "inputs": {"q": ["hi"]}}],
+                    "workflow_format": "yaml", "hardware": {"gpu": 1}}
+    });
+    let created: Value = reqwest::Client::new()
+        .post(format!("{hub}/jobs/v1/jobs"))
+        .bearer_auth(BOB)
+        .json(&json!({"spec": spec}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    created["job_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_string()
+}
+
+async fn wait_for(hub: &str, id: &str, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..100 {
+        let j = job(hub, id).await;
+        if ok(&j) {
+            return j;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("job {id} never got {what}: {}", job(hub, id).await);
+}
+
+fn fleet_view(id: &str, status: &str, waiting: bool) -> Value {
+    let mut v =
+        json!({"id": id, "status": status, "terminal": false, "site": "home", "kind": "ll"});
+    if waiting {
+        v["waiting"] = json!(true);
+        v["line_id"] = json!(id);
+        v["line"] = json!({"position": 2, "ahead": 1, "capacity": 1, "busy": 1});
+        v["words"] = json!("#2 in line for Fleet GPU · home");
+    }
+    json!({"ret_code": 0, "message": "", "data": v})
+}
+
+/// Fleet-bound jobs with no declared data go through lum.id's Fleet API as
+/// their owner: a job waiting in a Fleet line holds no slot in the hub's line
+/// (counted once), its status is polled through lum.id, a 429 or a 503 puts it
+/// back in the hub's line with a back-off instead of failing it, and a cancel
+/// reaches lum.id. A job that declares data goes the same way, carrying its
+/// binding (with the bridge secret, so lum.id forwards it).
+#[tokio::test]
+#[ignore = "requires a live Postgres; LUMID_JOBS_E2E=1 + DATABASE_URL"]
+async fn fleet_bound_jobs_go_through_lumids_fleet_api() {
+    let Some((st, hub, seen)) = boot_with(true).await else {
+        return;
+    };
+    assert!(st.settings.fleet_via_identity, "turned on for this test");
+    st.pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE jobs.jobs SET status = 'cancelled', ended_at = now()
+              WHERE status IN ('planned','submitted','running')",
+            &[],
+        )
+        .await
+        .unwrap();
+    FLEET_SEEN.lock().unwrap().clear();
+    FLEET_FROM_HUB.lock().unwrap().clear();
+    FLEET_CANCELS.lock().unwrap().clear();
+    // One slot in the hub's line, one running job per person.
+    *LINE_ANSWER.lock().unwrap() = Some(json!({"line": true, "capacity": 1, "per_user_running": 1,
+        "per_user_line": 16, "paused": false, "title": "Data jobs · home hub", "cancel": []}));
+    lumid_platform::jobs::line::pass(&st).await.unwrap();
+
+    // A: 202, waiting in the Fleet GPU line.
+    let wid = "home:ll:line-0123456789abcdef0123456789abcdef";
+    *FLEET_POSTS.lock().unwrap() = vec![(202, fleet_view(wid, "queued", true), None)];
+    let a = submit_model_job(&hub, "gen-a").await;
+    let ja = wait_status(&hub, &a, "submitted").await;
+    assert_eq!(ja["runtime_ref"], wid, "{ja}");
+    assert_eq!(ja["fleet"]["waiting"], true, "{ja}");
+    assert_eq!(ja["fleet"]["lined"], true, "{ja}");
+    assert_eq!(ja["fleet"]["words"], "#2 in line for Fleet GPU · home");
+    {
+        let f = FLEET_SEEN.lock().unwrap();
+        let (auth, body) = f.last().unwrap();
+        assert_eq!(
+            auth, "Bearer idtok.bob-sub",
+            "as the owner, identity audience"
+        );
+        assert_eq!(body["lumid_job"], a.as_str());
+        assert_eq!(body["format"], "lumilake");
+        assert_eq!(body["workflow"], "ops:\n- id: gen\n");
+        assert_eq!(body["inputs"], json!({"q": ["hi"]}));
+        assert_eq!(body["hardware"], json!({"gpu": 1}));
+        assert_eq!(
+            (body["site"].as_str(), body["app"].as_str()),
+            (Some("home"), Some("e2e"))
+        );
+    }
+
+    // Counted once: B (declares data) starts at once although the hub's line
+    // has one slot and Bob one running job: A is not counted here. B goes
+    // through lum.id too, bound: its binding, with the bridge secret.
+    *FLEET_POSTS.lock().unwrap() = vec![(202, fleet_view("home:ll:req-ll-5", "queued", false), None)];
+    let b = submit(&hub, "panel").await;
+    let bid = b["job_id"].as_str().unwrap().to_string();
+    let jb = wait_status(&hub, &bid, "submitted").await;
+    assert_eq!(jb["runtime_ref"], "home:ll:req-ll-5", "{jb}");
+    assert_eq!(jb["fleet"]["lined"], false, "ran at once: {jb}");
+    {
+        let f = FLEET_SEEN.lock().unwrap();
+        assert_eq!(f.len(), 2, "B went through lum.id");
+        let (_, body) = f.last().unwrap();
+        assert_eq!(body["lumid_job"], bid.as_str());
+        assert_eq!(body["lumid_binding"], json!({"job_id": bid}), "{body}");
+        assert_eq!(
+            *FLEET_FROM_HUB.lock().unwrap(),
+            vec![false, true],
+            "the secret only with a binding"
+        );
+    }
+    lumid_platform::jobs::line::pass(&st).await.unwrap();
+    let report = LINE_REPORTS.lock().unwrap().last().cloned().unwrap();
+    let ids: Vec<&str> = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["job_id"].as_str())
+        .collect();
+    assert!(!ids.contains(&a.as_str()), "{report}");
+    assert!(ids.contains(&bid.as_str()), "{report}");
+
+    // Polled through lum.id: still waiting, then admitted (same id), then done.
+    *FLEET_GETS.lock().unwrap() = vec![(200, fleet_view(wid, "queued", true), None)];
+    lumid_platform::jobs::dispatch::reconcile_once(&st)
+        .await
+        .unwrap();
+    assert_eq!(job(&hub, &a).await["status"], "submitted");
+    *FLEET_GETS.lock().unwrap() = vec![(
+        200,
+        json!({"ret_code": 0, "data": {"status": "running", "native_status": "running", "line_id": wid}}),
+        None,
+    )];
+    lumid_platform::jobs::dispatch::reconcile_once(&st)
+        .await
+        .unwrap();
+    let ja = wait_status(&hub, &a, "running").await;
+    assert_eq!(ja["fleet"]["waiting"], false, "{ja}");
+    assert_eq!(
+        ja["fleet"]["lined"], true,
+        "admitted there, still counted there"
+    );
+    assert_eq!(ja["runtime_ref"], wid);
+    *FLEET_GETS.lock().unwrap() = vec![(
+        200,
+        json!({"ret_code": 0, "data": {"status": "succeeded"}}),
+        None,
+    )];
+    lumid_platform::jobs::dispatch::reconcile_once(&st)
+        .await
+        .unwrap();
+    wait_status(&hub, &a, "succeeded").await;
+    seen.lock().unwrap().status = "completed".into();
+    lumid_platform::jobs::dispatch::reconcile_once(&st)
+        .await
+        .unwrap();
+    wait_status(&hub, &bid, "succeeded").await;
+
+    // C: lum.id says 429 → back to planned with lum.id's words and a back-off.
+    let words = "you already have 4 jobs waiting for Fleet GPU · home (at most 4)";
+    *FLEET_POSTS.lock().unwrap() = vec![(
+        429,
+        json!({"ret_code": 1429, "message": words}),
+        Some("120"),
+    )];
+    let c = submit_model_job(&hub, "gen-c").await;
+    let jc = wait_for(&hub, &c, "a back-off", |j| {
+        !j["fleet"]["retry_at"].is_null()
+    })
+    .await;
+    assert_eq!(jc["status"], "planned", "{jc}");
+    assert!(jc["admitted_at"].is_null(), "{jc}");
+    assert!(jc["error"].is_null(), "a cap is not a failure: {jc}");
+    assert_eq!(jc["fleet"]["refused"], 1);
+    assert_eq!(jc["line"]["held"], "fleet_backoff", "{jc}");
+    assert!(
+        jc["line"]["words"].as_str().unwrap().starts_with(words),
+        "{jc}"
+    );
+    // Not admitted again before the back-off ends.
+    let posts = FLEET_SEEN.lock().unwrap().len();
+    lumid_platform::jobs::line::pass(&st).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(FLEET_SEEN.lock().unwrap().len(), posts);
+    assert_eq!(job(&hub, &c).await["status"], "planned");
+
+    // Back-off over; lum.id answers 503 → back in line again (a retry), then 202.
+    let expire = || async {
+        st.pool
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE jobs.jobs SET fleet = jsonb_set(fleet, '{retry_at}', to_jsonb(now() - interval '1 minute'))
+                  WHERE job_id = $1::text::uuid",
+                &[&c],
+            )
+            .await
+            .unwrap();
+    };
+    *FLEET_POSTS.lock().unwrap() = vec![
+        (
+            503,
+            json!({"ret_code": 1503, "message": "no credential for this compute service"}),
+            None,
+        ),
+        (202, fleet_view("home:ll:req-ll-9", "queued", false), None),
+    ];
+    expire().await;
+    lumid_platform::jobs::line::pass(&st).await.unwrap();
+    let jc = wait_for(&hub, &c, "a retry", |j| j["fleet"]["retries"] == 1).await;
+    assert_eq!(jc["status"], "planned", "{jc}");
+    assert!(
+        jc["line"]["words"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable"),
+        "{jc}"
+    );
+    expire().await;
+    lumid_platform::jobs::line::pass(&st).await.unwrap();
+    let jc = wait_status(&hub, &c, "submitted").await;
+    assert_eq!(jc["runtime_ref"], "home:ll:req-ll-9");
+    assert_eq!(
+        jc["fleet"]["lined"], false,
+        "ran at once: holds its slot here"
+    );
+    lumid_platform::jobs::line::pass(&st).await.unwrap();
+    let report = LINE_REPORTS.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["job_id"] == c.as_str() && i["state"] == "running"),
+        "{report}"
+    );
+
+    // A cancel reaches lum.id with the fleet id.
+    reqwest::Client::new()
+        .post(format!("{hub}/jobs/v1/jobs/{c}/cancel"))
+        .bearer_auth(BOB)
+        .send()
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if !FLEET_CANCELS.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        *FLEET_CANCELS.lock().unwrap(),
+        vec!["home:ll:req-ll-9".to_string()]
+    );
+
+    // Switched off: the same kind of job goes straight to the runtime.
+    let mut settings = (*st.settings).clone();
+    settings.fleet_via_identity = false;
+    let st2 = AppState {
+        settings: Arc::new(settings),
+        ..st.clone()
+    };
+    let id: uuid::Uuid = st2
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "INSERT INTO jobs.jobs (home_hub, owner_sub, app, runtime, site, status, spec)
+             VALUES ('home', 'bob-sub', 'e2e', 'lumilake', 'home', 'planned',
+                     '{\"payload\":{\"data\":[{\"name\":\"x\",\"workflow\":\"ops: []\"}],\"workflow_format\":\"yaml\"}}')
+             RETURNING job_id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let posts = FLEET_SEEN.lock().unwrap().len();
+    lumid_platform::jobs::dispatch::dispatch(&st2, id).await;
+    let j = job(&hub, &id.to_string()).await;
+    assert_eq!(j["runtime_ref"], "req-ll-1", "{j}");
+    assert!(j["fleet"].is_null(), "{j}");
+    assert_eq!(FLEET_SEEN.lock().unwrap().len(), posts);
+    *LINE_ANSWER.lock().unwrap() = None;
+    *FLEET_POSTS.lock().unwrap() = vec![];
+    *FLEET_GETS.lock().unwrap() = vec![];
 }

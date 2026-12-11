@@ -16,7 +16,9 @@
 //! * Phase 4: the service (`service`) behind both `/jobs/v1/*` (`api`) and
 //!   the MCP tools (`mcp_tools`) — one implementation, two surfaces.
 //! * Phase 5: dispatch to runtimes as the job's owner, and a status
-//!   reconciler (`dispatch`; Lumilake first).
+//!   reconciler (`dispatch`; Lumilake first). Fleet-bound jobs that declare
+//!   no data go through lum.id's Fleet API (`fleet`); the hub's own line is
+//!   `line`.
 //!
 //! Everything is off unless `LUMID_JOBS_ENABLED` is set: no schema, no seed,
 //! and `ljt_` tokens are refused — deploying it changes nothing.
@@ -25,6 +27,7 @@ pub mod access;
 pub mod api;
 pub mod dispatch;
 pub mod enforce;
+pub mod fleet;
 pub mod inputs;
 pub mod line;
 pub mod mcp_tools;
