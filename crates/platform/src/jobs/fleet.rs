@@ -8,13 +8,17 @@
 //!
 //! - **Who:** a 15-minute owner token minted with audience `lumid-identity`
 //!   (lum.id's own API refuses the runtime audiences the direct path mints).
-//! - **Which jobs:** `LUMID_DATA_FLEET_VIA_IDENTITY` (default off, until lum.id forwards a job's data binding), runtime
-//!   `lumilake` or `flowmesh`, a payload the Fleet API can carry (one YAML
-//!   workflow), and **no declared data-plane source**. lum.id's Fleet API keeps
-//!   `lumid_job` on its row and never sends it upstream, so the runtime would get
-//!   no job binding and its data steps would read with its own server-wide
-//!   token. A job that declares data therefore keeps the direct path, which
-//!   binds it (`dispatch.rs`); the hub never hands off a job it promised to scope.
+//! - **Which jobs:** `LUMID_DATA_FLEET_VIA_IDENTITY` (default on), runtime
+//!   `lumilake` or `flowmesh`, and a payload the Fleet API can carry (one YAML
+//!   workflow).
+//! - **Declared data:** the job's binding (the same `lumid_job` object the
+//!   direct path sends, `dispatch.rs`) goes as `lumid_binding`, with the bridge
+//!   secret on the call. lum.id takes a binding only with that secret, and
+//!   submits it upstream as `lumid_job` on a credential carrying
+//!   `lumid-job:bind` — now, or when the job's turn comes in the Fleet line. As
+//!   on the direct path, the hub first checks the runtime understands the
+//!   binding, and fails the job in words if not; it never hands off a job it
+//!   promised to scope without the scope.
 //! - **States** (`jobs.jobs.fleet`, jsonb, `null` for the direct path):
 //!   - `submitted`, `fleet.waiting = true`: waiting in a Fleet line. It holds no
 //!     slot in this hub's line (`fleet.lined`), so it is counted once.
@@ -93,13 +97,7 @@ fn only_keys(
 
 /// The `POST /me/fleet/jobs` body for this job, or why it goes the direct way.
 pub fn request(job_id: Uuid, job: &Value) -> Result<Value, String> {
-    if job["sources"].as_array().is_some_and(|a| !a.is_empty()) {
-        return Err(
-            "it declares data, and lum.id's Fleet API does not carry the job \
-                    binding to the runtime"
-                .into(),
-        );
-    }
+    let declares_data = job["sources"].as_array().is_some_and(|a| !a.is_empty());
     let site = job["site"].as_str().ok_or("no planned site")?;
     let app = job["app"].as_str().unwrap_or("");
     let payload = job["spec"]["payload"]
@@ -174,6 +172,13 @@ pub fn request(job_id: Uuid, job: &Value) -> Result<Value, String> {
     }
     if identity_app_ok(app) {
         body["app"] = json!(app);
+    }
+    if declares_data {
+        body["lumid_binding"] = match job["runtime"].as_str() {
+            // Lumilake's binding is exactly {job_id}, as on the direct path.
+            Some("lumilake") => json!({"job_id": job_id.to_string()}),
+            _ => dispatch::full_binding(job_id, job, site)?,
+        };
     }
     Ok(body)
 }
@@ -328,13 +333,27 @@ pub fn backoff_words(fleet: &Value) -> Option<String> {
 
 /// `POST {base}/api/v1/me/fleet/jobs` as the owner.
 pub async fn post_run(http: &reqwest::Client, base: &str, token: &str, body: &Value) -> Submitted {
-    let resp = http
+    post_run_as_hub(http, base, token, None, body).await
+}
+
+/// `post_run`, with the bridge secret when the body carries a job binding
+/// (lum.id takes `lumid_binding` only from a hub).
+pub async fn post_run_as_hub(
+    http: &reqwest::Client,
+    base: &str,
+    token: &str,
+    bridge_secret: Option<&str>,
+    body: &Value,
+) -> Submitted {
+    let mut req = http
         .post(format!("{base}/api/v1/me/fleet/jobs"))
         .bearer_auth(token)
         .json(body)
-        .timeout(SUBMIT_TIMEOUT)
-        .send()
-        .await;
+        .timeout(SUBMIT_TIMEOUT);
+    if let Some(s) = bridge_secret {
+        req = req.header("X-Bridge-Secret", s);
+    }
+    let resp = req.send().await;
     let resp = match resp {
         Ok(r) => r,
         Err(e) if e.is_connect() => {
@@ -404,9 +423,18 @@ pub async fn get_status(http: &reqwest::Client, base: &str, token: &str, id: &st
 /// line (a cap, or lum.id unavailable); `Err` fails the job.
 pub async fn submit(st: &AppState, job_id: Uuid, job: &Value, body: &Value) -> Result<(), String> {
     let owner = job["owner"].as_str().unwrap_or("");
+    let bound = !body["lumid_binding"].is_null();
+    if bound {
+        // As on the direct path: a runtime that would ignore the binding
+        // would read with its server-wide token, so the job is refused.
+        let runtime = job["runtime"].as_str().unwrap_or("");
+        let site = job["site"].as_str().unwrap_or("");
+        dispatch::check_runtime_binds(st, runtime, site, owner).await?;
+    }
     let token = dispatch::mint_token(st, owner, IDENTITY_AUDIENCE, &[]).await?;
     let prev = &job["fleet"];
-    match post_run(&st.http, &identity_base(st), &token, body).await {
+    let secret = bound.then_some(st.settings.bridge_secret.as_str());
+    match post_run_as_hub(&st.http, &identity_base(st), &token, secret, body).await {
         Submitted::Accepted(view) => accepted(st, job_id, job, &view).await,
         Submitted::Refused { words, retry_after } => {
             let n = prev["refused"].as_i64().unwrap_or(0) + 1;
@@ -648,11 +676,23 @@ mod tests {
     }
 
     #[test]
-    fn jobs_the_fleet_api_cannot_carry_go_direct() {
-        // Declared data: the Fleet API would drop the job binding.
+    fn a_job_that_declares_data_carries_its_binding() {
+        let id = Uuid::from_u128(9);
         let mut j = ll_job(ll_payload());
+        assert!(request(id, &j).unwrap().get("lumid_binding").is_none());
         j["sources"] = json!([{"ref": "lumid-data://a.b"}]);
-        assert!(request(Uuid::nil(), &j).unwrap_err().contains("binding"));
+        let b = request(id, &j).unwrap();
+        assert_eq!(b["lumid_binding"], json!({"job_id": id.to_string()}));
+        assert_eq!(b["lumid_job"], id.to_string());
+        // FlowMesh: the full binding, which needs a planned data URL.
+        let mut j = ll_job(json!({"yaml": "apiVersion: v1\nspec: {}\n"}));
+        j["runtime"] = json!("flowmesh");
+        j["sources"] = json!([{"ref": "lumid-data://a.b"}]);
+        assert!(request(id, &j).unwrap_err().contains("data URL"));
+    }
+
+    #[test]
+    fn jobs_the_fleet_api_cannot_carry_go_direct() {
         // Not YAML, several entries, unknown fields, a sandbox.
         let mut p = ll_payload();
         p["workflow_format"] = json!("native");

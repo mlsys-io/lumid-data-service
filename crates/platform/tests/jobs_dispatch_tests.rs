@@ -114,7 +114,13 @@ async fn stub_lumid() -> String {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
+        let hub = headers.get("x-bridge-secret").and_then(|v| v.to_str().ok()) == Some(BRIDGE);
+        // lum.id takes a binding only from a hub (the bridge secret).
+        if !b["lumid_binding"].is_null() && !hub {
+            return (StatusCode::FORBIDDEN, HeaderMap::new(), Json(json!({"ret_code": 1403})));
+        }
         FLEET_SEEN.lock().unwrap().push((auth, b));
+        FLEET_FROM_HUB.lock().unwrap().push(hub);
         let (code, body, retry_after) = next_answer(&FLEET_POSTS);
         let mut h = HeaderMap::new();
         if let Some(ra) = retry_after {
@@ -157,6 +163,8 @@ static FLEET_GETS: Mutex<Vec<Answer>> = Mutex::new(Vec::new());
 /// (Authorization, body) of each Fleet submit; the ids cancelled there.
 static FLEET_SEEN: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
 static FLEET_CANCELS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Whether each Fleet submit carried the bridge secret.
+static FLEET_FROM_HUB: Mutex<Vec<bool>> = Mutex::new(Vec::new());
 
 fn next_answer(q: &Mutex<Vec<Answer>>) -> Answer {
     let mut q = q.lock().unwrap();
@@ -339,7 +347,13 @@ async fn stub_runtime(
     .await
 }
 
+/// The hub with jobs sent straight to their runtimes (the direct path).
 async fn boot() -> Option<(AppState, String, Shared)> {
+    boot_with(false).await
+}
+
+/// The hub; `via_fleet` sends Lumilake/FlowMesh jobs through lum.id's Fleet API.
+async fn boot_with(via_fleet: bool) -> Option<(AppState, String, Shared)> {
     if std::env::var("LUMID_JOBS_E2E").ok().as_deref() != Some("1") {
         eprintln!("skipping: set LUMID_JOBS_E2E=1 + DATABASE_URL to run live");
         return None;
@@ -365,7 +379,7 @@ async fn boot() -> Option<(AppState, String, Shared)> {
     .await;
     let url = reqwest::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
     let mut s = Settings::from_env();
-    s.fleet_via_identity = true;
+    s.fleet_via_identity = via_fleet;
     s.db_host = url.host_str().unwrap().into();
     s.db_port = url.port().unwrap_or(5432);
     s.db_user = url.username().into();
@@ -962,11 +976,12 @@ fn fleet_view(id: &str, status: &str, waiting: bool) -> Value {
 /// their owner: a job waiting in a Fleet line holds no slot in the hub's line
 /// (counted once), its status is polled through lum.id, a 429 or a 503 puts it
 /// back in the hub's line with a back-off instead of failing it, and a cancel
-/// reaches lum.id. A job that declares data keeps the direct, bound path.
+/// reaches lum.id. A job that declares data goes the same way, carrying its
+/// binding (with the bridge secret, so lum.id forwards it).
 #[tokio::test]
 #[ignore = "requires a live Postgres; LUMID_JOBS_E2E=1 + DATABASE_URL"]
 async fn fleet_bound_jobs_go_through_lumids_fleet_api() {
-    let Some((st, hub, seen)) = boot().await else {
+    let Some((st, hub, seen)) = boot_with(true).await else {
         return;
     };
     assert!(st.settings.fleet_via_identity, "turned on for this test");
@@ -982,6 +997,7 @@ async fn fleet_bound_jobs_go_through_lumids_fleet_api() {
         .await
         .unwrap();
     FLEET_SEEN.lock().unwrap().clear();
+    FLEET_FROM_HUB.lock().unwrap().clear();
     FLEET_CANCELS.lock().unwrap().clear();
     // One slot in the hub's line, one running job per person.
     *LINE_ANSWER.lock().unwrap() = Some(json!({"line": true, "capacity": 1, "per_user_running": 1,
@@ -1015,18 +1031,27 @@ async fn fleet_bound_jobs_go_through_lumids_fleet_api() {
         );
     }
 
-    // Counted once: B (declares data → direct, bound) starts at once although
-    // the hub's line has one slot and Bob one running job: A is not counted here.
+    // Counted once: B (declares data) starts at once although the hub's line
+    // has one slot and Bob one running job: A is not counted here. B goes
+    // through lum.id too, bound: its binding, with the bridge secret.
+    *FLEET_POSTS.lock().unwrap() = vec![(202, fleet_view("home:ll:req-ll-5", "queued", false), None)];
     let b = submit(&hub, "panel").await;
     let bid = b["job_id"].as_str().unwrap().to_string();
     let jb = wait_status(&hub, &bid, "submitted").await;
-    assert_eq!(jb["runtime_ref"], "req-ll-1");
-    assert!(jb["fleet"].is_null(), "{jb}");
-    assert_eq!(
-        FLEET_SEEN.lock().unwrap().len(),
-        1,
-        "B did not go through lum.id"
-    );
+    assert_eq!(jb["runtime_ref"], "home:ll:req-ll-5", "{jb}");
+    assert_eq!(jb["fleet"]["lined"], false, "ran at once: {jb}");
+    {
+        let f = FLEET_SEEN.lock().unwrap();
+        assert_eq!(f.len(), 2, "B went through lum.id");
+        let (_, body) = f.last().unwrap();
+        assert_eq!(body["lumid_job"], bid.as_str());
+        assert_eq!(body["lumid_binding"], json!({"job_id": bid}), "{body}");
+        assert_eq!(
+            *FLEET_FROM_HUB.lock().unwrap(),
+            vec![false, true],
+            "the secret only with a binding"
+        );
+    }
     lumid_platform::jobs::line::pass(&st).await.unwrap();
     let report = LINE_REPORTS.lock().unwrap().last().cloned().unwrap();
     let ids: Vec<&str> = report["items"]

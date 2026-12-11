@@ -219,9 +219,14 @@ admitted; the reconciler polls `GET /api/v1/me/fleet/jobs/<id>?view=status` and 
 with lum.id's words and a back-off (its `Retry-After`, else 60 s doubling to 30 min); never failed.
 Unreachable or 502/503/504: the same, failed after 5 tries in a row. Any other refusal fails it.
 
-A job that **declares data keeps the direct path**: lum.id's Fleet API keeps `lumid_job` on its own
-row and never sends it upstream, so the runtime would read with its server-wide token instead of
-the job's scoped one. `LUMID_DATA_FLEET_VIA_IDENTITY=true` turns this on (default `false`: off until lum.id forwards a job's data binding, since through lum.id a job loses its scoped data token).
+A job that **declares data** carries its binding: the same `lumid_job` object the direct path sends
+the runtime goes as `lumid_binding`, with the hub's bridge secret on the call. lum.id takes a binding
+only with that secret and submits it upstream as `lumid_job`, on a credential carrying
+`lumid-job:bind` (lum.id v0.5.605+), at once or when the job's turn comes in the Fleet line. As on
+the direct path, the hub first checks the runtime understands the binding (`LumidJobBinding` in its
+OpenAPI) and fails the job in words if it does not.
+
+`LUMID_DATA_FLEET_VIA_IDENTITY` (default `true`); `false` sends every job straight to its runtime.
 
 ## Hub-to-hub sync (jobs registry)
 Federated data hubs (`home` = the entrance, `nus`, …) share the **jobs registry**, each hub's

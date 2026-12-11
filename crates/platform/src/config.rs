@@ -337,10 +337,10 @@ pub struct Settings {
     /// hub outside the cloud cluster this is a private route to identity.
     pub bridge_url: String,
     /// `LUMID_DATA_FLEET_VIA_IDENTITY` — send fleet-bound jobs (Lumilake,
-    /// FlowMesh) that declare no data through lum.id's Fleet API
-    /// (`POST /api/v1/me/fleet/jobs` on `bridge_url`), so they wait once, in
-    /// the Fleet line. Default OFF until lum.id forwards a job's data binding
-    /// (through lum.id a job loses its scoped data token); `true` turns it on.
+    /// FlowMesh) through lum.id's Fleet API (`POST /api/v1/me/fleet/jobs` on
+    /// `bridge_url`), so they wait once, in the Fleet line. A job that declares
+    /// data carries its binding there (lum.id forwards it, identity v0.5.605+).
+    /// Default on; `false` sends every job straight to its runtime.
     pub fleet_via_identity: bool,
     /// `LUMID_JOBS_SITES_JSON` — candidate compute sites for the planner
     /// (`[{site, runtimes, ext_egress?, cached_models?}]`).
@@ -558,7 +558,7 @@ impl Settings {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| env_str("AUTH_URL", "https://lum.id")),
             fleet_via_identity: matches!(
-                env_str("DATA_FLEET_VIA_IDENTITY", "false")
+                env_str("DATA_FLEET_VIA_IDENTITY", "true")
                     .trim()
                     .to_lowercase()
                     .as_str(),

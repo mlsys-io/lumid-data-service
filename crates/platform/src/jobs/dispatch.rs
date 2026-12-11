@@ -258,7 +258,7 @@ pub fn dispatches(st: &AppState, runtime: &str, site: &str) -> bool {
 
 /// The binding FlowMesh and the sandbox accept: the job, its planned data
 /// URL, its site, and each source's planned route. Never a token.
-fn full_binding(job_id: Uuid, job: &Value, site: &str) -> Result<Value, String> {
+pub(crate) fn full_binding(job_id: Uuid, job: &Value, site: &str) -> Result<Value, String> {
     let sources: Vec<Value> = job["sources"]
         .as_array()
         .map(|a| {
@@ -279,6 +279,26 @@ fn full_binding(job_id: Uuid, job: &Value, site: &str) -> Result<Value, String> 
     Ok(
         json!({"job_id": job_id.to_string(), "data_url": data_url, "site": site, "sources": sources}),
     )
+}
+
+/// For a bound job sent through lum.id's Fleet API (`fleet.rs`): the runtime
+/// at its site must understand `lumid_job`, checked as the owner, exactly as
+/// before a direct submit.
+pub(crate) async fn check_runtime_binds(
+    st: &AppState,
+    runtime: &str,
+    site: &str,
+    owner: &str,
+) -> Result<(), String> {
+    let base = base_url(st, runtime, site)?;
+    let token = mint_for_owner(st, owner, runtime).await?;
+    if !runtime_supports_jobs(st, &base, &token).await? {
+        return Err(format!(
+            "the {runtime} at {base} does not support job-scoped data (no LumidJobBinding in \
+             its API); refusing to dispatch rather than let it read with its server-wide token"
+        ));
+    }
+    Ok(())
 }
 
 /// Submit to a runtime that reports its own status back to the hub (FlowMesh,
