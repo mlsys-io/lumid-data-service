@@ -3,8 +3,9 @@
 //! Bearer tokens (PAT `lm_pat_live_*`/`rm_pat_live_*` or RS256 JWT) are
 //! validated via `POST {lumid_url}/api/v1/identity/introspect` and cached for a
 //! short TTL keyed on SHA-256 of the token (so heap dumps don't leak secrets).
-//! Negative results are cached too. Transport failures bubble up so the caller
-//! can fail closed (503).
+//! Negative results are cached too. Transport failures, and lum.id answering
+//! 5xx/429/408 or a non-JSON 200, bubble up so the caller fails closed with a
+//! retryable 503 instead of a cached 401.
 
 use std::time::Duration;
 
@@ -132,13 +133,24 @@ impl LumidClient {
             .await
             .map_err(|e| LumidError::Unreachable(e.to_string()))?;
 
-        if resp.status() != reqwest::StatusCode::OK {
+        let status = resp.status();
+        if status != reqwest::StatusCode::OK {
+            if lumid_status_is_outage(status) {
+                // A 5xx/429/408 is lum.id (or the proxy in front of it) failing,
+                // not a verdict on the token: answer 503 and cache nothing, so a
+                // blip doesn't 401 every caller for the cache TTL.
+                return Err(LumidError::Unreachable(format!(
+                    "introspect answered {status}"
+                )));
+            }
             self.cache.insert(key, None).await;
             return Ok(None);
         }
         let body: IntrospectBody = match resp.json().await {
             Ok(b) => b,
-            Err(_) => return Ok(None),
+            // A 200 that isn't the introspect JSON (a proxy's error page) says
+            // nothing about the token either.
+            Err(e) => return Err(LumidError::Unreachable(format!("introspect body: {e}"))),
         };
         let (sub, role, email, active, scopes, aud) = match body.data {
             Some(d) => (d.sub, d.role, d.email, d.active, d.scopes, d.aud),
@@ -177,6 +189,14 @@ impl LumidClient {
 /// True when the introspected token may authenticate a caller of the service
 /// named `ours`: no `aud` reported (a PAT, or a lum.id that predates the
 /// field), or `aud` names `ours` or the general `lumid-ecosystem` audience.
+/// True when an introspect status means lum.id couldn't answer (retry later),
+/// as opposed to a refusal of the token.
+pub(crate) fn lumid_status_is_outage(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
 pub(crate) fn audience_ok(aud: Option<&[String]>, ours: &str) -> bool {
     match aud {
         None => true,
@@ -187,10 +207,28 @@ pub(crate) fn audience_ok(aud: Option<&[String]>, ours: &str) -> bool {
 
 #[cfg(test)]
 mod audience_tests {
-    use super::audience_ok;
+    use super::{audience_ok, lumid_status_is_outage};
 
     fn v(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn outage_statuses_are_not_rejections() {
+        use reqwest::StatusCode as S;
+        for s in [
+            S::BAD_GATEWAY,
+            S::SERVICE_UNAVAILABLE,
+            S::GATEWAY_TIMEOUT,
+            S::INTERNAL_SERVER_ERROR,
+            S::TOO_MANY_REQUESTS,
+            S::REQUEST_TIMEOUT,
+        ] {
+            assert!(lumid_status_is_outage(s), "{s}");
+        }
+        for s in [S::UNAUTHORIZED, S::FORBIDDEN, S::BAD_REQUEST, S::NOT_FOUND] {
+            assert!(!lumid_status_is_outage(s), "{s}");
+        }
     }
 
     #[test]
