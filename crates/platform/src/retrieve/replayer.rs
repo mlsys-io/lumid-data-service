@@ -237,7 +237,9 @@ fn is_query_canceled(e: &tokio_postgres::Error) -> bool {
 /// the message, and any hint live behind `as_db_error()`. Formatting the error
 /// directly therefore produced:
 ///
-///     bad request: SQL execution failed: db error
+/// ```text
+/// bad request: SQL execution failed: db error
+/// ```
 ///
 /// for a typo'd table name, a permissions failure, and a syntax error alike.
 /// That is not a cosmetic problem: during the 2026-08-30/31 `/retrieve`
