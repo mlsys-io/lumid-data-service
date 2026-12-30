@@ -136,6 +136,13 @@ pub async fn serve(parts: ServeParts) -> anyhow::Result<()> {
     validate_settings(&settings)?;
     let bind_addr = settings.bind_addr.clone();
     let pool = db::build_pool(&settings)?;
+    // Optional secondary pool for xpio/mailbox when that schema lives in a
+    // separate Postgres instance (findata: warehouse in the main pool, LQT
+    // mailbox + xpio.* in the LQT data DB). None ⇒ handlers use the main pool.
+    let xpio_pool = db::build_xpio_pool(&settings)?;
+    if xpio_pool.is_some() {
+        tracing::info!("xpio: dedicated secondary DB pool active (LUMID_XPIO_DB_HOST set)");
+    }
     let lumid = Arc::new(auth::lumid::LumidClient::new(&settings));
     let local_keys = Arc::new(auth::parse_local_keys(&settings.api_keys_raw));
     let rate = Arc::new(auth::ratelimit::RateLimiter::new(
@@ -176,6 +183,20 @@ pub async fn serve(parts: ServeParts) -> anyhow::Result<()> {
             }
         }
     };
+
+    // Ack-apply: advance inbox rows whose ack has landed.
+    //
+    // TOP-LEVEL on purpose. This first lived inside the `match (&redis,
+    // &redis_client)` arm below, next to the realtime workers — which meant it
+    // only spawned when BOTH redis handles existed. On a read-only surface with
+    // no redis (lqt-inspect) the arm never runs, so the worker was never
+    // started: it compiled, tests passed, the symbol was in the image, the env
+    // was set, and it did nothing. Zero log lines was the only tell.
+    //
+    // It needs `pool` and nothing else, so it must not be gated on redis.
+    if let Some(cfg) = crate::ack_apply::AckApplyConfig::from_env() {
+        tokio::spawn(cfg.run(pool.clone()));
+    }
 
     let hub = match (&redis, &redis_client) {
         (Some(mux), Some(client)) => {
@@ -318,7 +339,7 @@ pub async fn serve(parts: ServeParts) -> anyhow::Result<()> {
     }
 
     let state = state::AppState {
-        pool, settings, lumid, local_keys, rate, concurrency, redis, redis_client, hub, http,
+        pool, xpio_pool, settings, lumid, local_keys, rate, concurrency, redis, redis_client, hub, http,
         http_stream, llm_pool, read_cache, blob_store, backends, feed_liveness, card_store,
         federation, shadow_cache,
     };
