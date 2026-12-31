@@ -186,9 +186,6 @@ impl LumidClient {
     }
 }
 
-/// True when the introspected token may authenticate a caller of the service
-/// named `ours`: no `aud` reported (a PAT, or a lum.id that predates the
-/// field), or `aud` names `ours` or the general `lumid-ecosystem` audience.
 /// True when an introspect status means lum.id couldn't answer (retry later),
 /// as opposed to a refusal of the token.
 pub(crate) fn lumid_status_is_outage(status: reqwest::StatusCode) -> bool {
@@ -197,6 +194,9 @@ pub(crate) fn lumid_status_is_outage(status: reqwest::StatusCode) -> bool {
         || status == reqwest::StatusCode::REQUEST_TIMEOUT
 }
 
+/// True when the introspected token may authenticate a caller of the service
+/// named `ours`: no `aud` reported (a PAT, or a lum.id that predates the
+/// field), or `aud` names `ours` or the general `lumid-ecosystem` audience.
 pub(crate) fn audience_ok(aud: Option<&[String]>, ours: &str) -> bool {
     match aud {
         None => true,
