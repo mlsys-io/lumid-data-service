@@ -14,7 +14,9 @@
 //! Call sites propagated that error, so on a local store the write failed
 //! outright. Measured 2026-08-31: every `POST /findata/retrieve` returned
 //!
-//!     internal error: object store write failed: Operation not yet implemented.
+//! ```text
+//! internal error: object store write failed: Operation not yet implemented.
+//! ```
 //!
 //! including `SELECT 1`, because the query had already succeeded and it was the
 //! RESULT WRITE that failed. `/health` stayed green throughout — nothing was

@@ -1,0 +1,10 @@
+{
+  "check": {
+    "tests": {
+      "docker": true,
+      "size": "c4m8",
+      "minutes": 40,
+      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential pkg-config libssl-dev protobuf-compiler curl git ca-certificates >/dev/null && curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal && . ~/.cargo/env && cargo test --locked --workspace && docker run -d --name check-pg -e POSTGRES_PASSWORD=check -p 127.0.0.1:55432:5432 postgres:17 >/dev/null && for i in $(seq 60); do docker exec check-pg pg_isready -h 127.0.0.1 -q && break; sleep 1; done && export LUMID_JOBS_E2E=1 LUMID_SYNC_E2E=1 LUMID_ISOLATION_E2E=1 && for t in hub_sync_tests jobs_api_tests jobs_dispatch_tests jobs_enforce_tests jobs_registry_tests sync_inbox_ledger_tests tenant_isolation_tests activity_tests agent_tests; do echo \"== $t\"; docker exec check-pg createdb -h 127.0.0.1 -U postgres $t && DATABASE_URL=postgres://postgres:check@127.0.0.1:55432/$t cargo test --locked -p lumid-platform --test $t -- --ignored --test-threads=1 || exit 1; done"
+    }
+  }
+}
