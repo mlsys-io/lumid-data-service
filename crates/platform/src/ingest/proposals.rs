@@ -168,19 +168,35 @@ pub async fn create(
         "columns": &inferred, "key": &key,
     });
     let client = pool.get().await?;
+    // A table waits for one review at a time: sending the same records again must
+    // not start a second one. (Older databases also have a unique constraint on
+    // schema + table, which used to turn the second call into a 500.)
+    if let Some(answer) = waiting_proposal(&client, &schema_n, &table_n, sub).await? {
+        return Ok(answer);
+    }
     let row = client
-        .query_one(
+        .query_opt(
             "INSERT INTO provenance.ingress_proposals \
                (declared_schema, declared_table, proposer_sub, proposer_role, \
                 inferred_schema, inferred_key, sample_records, drop_count, \
                 suggested_backend, status, rounds) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10) \
+             ON CONFLICT DO NOTHING \
              RETURNING proposal_id::text",
             &[&schema_n, &table_n, &sub, &role, &Value::Object(inferred.clone()),
               &key, &Value::Array(sample), &(skipped.len() as i64), &suggested.as_str(),
               &json!([round0])],
         )
         .await?;
+    let Some(row) = row else {
+        // Another call was faster, or this table was reviewed before.
+        if let Some(answer) = waiting_proposal(&client, &schema_n, &table_n, sub).await? {
+            return Ok(answer);
+        }
+        return Err(ApiError::Conflict(format!(
+            "{schema_n}.{table_n} was proposed and reviewed before; ask an admin to reopen it"
+        )));
+    };
     let pid: String = row.get(0);
     Ok(json!({
         "status": "proposed",
@@ -190,9 +206,49 @@ pub async fn create(
         "suggested_key": key,
         "skipped_keys": skipped,
         "suggested_backend": suggested.as_str(),
-        "note": "net-new table — negotiate the schema: GET /catalog/ingress/proposals/{id}, \
-                 then approve / reject / counter (POST /ingress/proposals/{id}/{approve,reject,counter})."
+        "note": NEXT_STEPS,
     }))
+}
+
+const NEXT_STEPS: &str = "net-new table — negotiate the schema: GET /catalog/ingress/proposals/{id}, \
+     then approve / reject / counter (POST /ingress/proposals/{id}/{approve,reject,counter}).";
+
+/// The proposal for this table that still waits for review: the caller's own one
+/// as it stands, or a 409 (without its details) when somebody else made it.
+async fn waiting_proposal(
+    client: &deadpool_postgres::Object,
+    schema: &str,
+    table: &str,
+    sub: &str,
+) -> ApiResult<Option<Value>> {
+    let Some(r) = client
+        .query_opt(
+            "SELECT proposal_id::text, proposer_sub, inferred_schema, inferred_key, suggested_backend \
+               FROM provenance.ingress_proposals \
+              WHERE declared_schema=$1 AND declared_table=$2 AND status='pending' \
+              ORDER BY (proposer_sub=$3) DESC, created_at DESC LIMIT 1",
+            &[&schema, &table, &sub],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    if r.get::<_, String>(1) != sub {
+        return Err(ApiError::Conflict(format!(
+            "{schema}.{table} is already proposed by somebody else and waits for review"
+        )));
+    }
+    Ok(Some(json!({
+        "status": "proposed",
+        "already_proposed": true,
+        "proposal_id": r.get::<_, String>(0),
+        "target": format!("{schema}.{table}"),
+        "suggested_columns": r.get::<_, Value>(2),
+        "suggested_key": r.get::<_, Option<Vec<String>>>(3).unwrap_or_default(),
+        "skipped_keys": [],
+        "suggested_backend": r.get::<_, String>(4),
+        "note": NEXT_STEPS,
+    })))
 }
 
 /// Full detail of one proposal: current suggested schema + the round history.
