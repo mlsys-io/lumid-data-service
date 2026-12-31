@@ -21,6 +21,8 @@ pub enum ApiError {
     Validation(serde_json::Value),
     #[error("forbidden: {0}")]
     Forbidden(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("service unavailable: {0}")]
     Unavailable(String),
     /// The endpoint's backing relation does not exist in THIS deployment's
@@ -63,6 +65,7 @@ impl ApiError {
             ApiError::NotFound(s) => ApiError::NotFound(s.clone()),
             ApiError::Validation(v) => ApiError::Validation(v.clone()),
             ApiError::Forbidden(s) => ApiError::Forbidden(s.clone()),
+            ApiError::Conflict(s) => ApiError::Conflict(s.clone()),
             ApiError::Unavailable(s) => ApiError::Unavailable(s.clone()),
             ApiError::NotImplemented(s) => ApiError::NotImplemented(s.clone()),
             ApiError::Internal(e) => ApiError::Internal(anyhow::anyhow!("{e:#}")),
@@ -77,6 +80,7 @@ impl ApiError {
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
+            ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
